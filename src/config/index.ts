@@ -18,6 +18,7 @@
 
 import dotenv from 'dotenv';
 import { z, ZodError } from 'zod';
+import { SUPPORTED_TRADING_PAIRS } from '../utils/types';
 
 if (process.env['NODE_ENV'] !== 'test') {
   dotenv.config();
@@ -43,7 +44,7 @@ const PLACEHOLDER_TOKENS = new Set([
   'your_dashboard_api_token_here',
 ]);
 
-const tradingPairSchema = z.enum(['BTCUSDT', 'ETHUSDT', 'SOLUSDT']);
+const tradingPairSchema = z.enum(SUPPORTED_TRADING_PAIRS);
 const timeframeSchema = z.enum(['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '12h', '1d']);
 const tradingModeSchema = z.enum(['live', 'dryrun', 'replay']);
 
@@ -85,6 +86,19 @@ const configSchema = z.object({
     codexPath: z.string().min(1).default('codex'),
     geminiPath: z.string().min(1).default('gemini'),
   }),
+  aiValidation: z.object({
+    enabled: z.boolean().default(true),
+    requireRealCliInLive: z.boolean().default(true),
+    realCliVetoScore: z.number().int().min(0).max(100).default(25),
+    realCliRiskVetoCount: z.number().int().min(1).max(10).default(2),
+    thresholds: z.object({
+      safe: z.number().int().min(1).max(100).default(78),
+      swing: z.number().int().min(1).max(100).default(68),
+      investing: z.number().int().min(1).max(100).default(65),
+      aggressive: z.number().int().min(1).max(100).default(58),
+      scalping: z.number().int().min(1).max(100).default(65),
+    }),
+  }),
   trading: z.object({
     pairs: z.array(tradingPairSchema).nonempty(),
     defaultTimeframe: timeframeSchema.default('15m'),
@@ -94,21 +108,21 @@ const configSchema = z.object({
   }),
   dryRun: z.object({
     balance: z.number().finite().positive().default(10000),
-    leverage: z.number().int().min(1).max(20).default(10),
+    leverage: z.number().int().min(1).max(20).default(3),
     feeRate: z.number().finite().min(0).max(0.01).default(0.0004),
     slippage: z.number().finite().min(0).max(0.05).default(0.0002),
     restoreOpenPositions: z.boolean().default(true),
     strictRestore: z.boolean().default(false),
   }),
   risk: z.object({
-    maxDailyLossPercent: z.number().finite().positive().max(50).default(5),
+    maxDailyLossPercent: z.number().finite().positive().max(50).default(3),
     maxOpenPositions: z.number().int().min(1).max(20).default(3),
-    maxPositionSizePercent: z.number().finite().positive().max(10).default(10),
+    maxPositionSizePercent: z.number().finite().positive().max(10).default(1),
     maxPositionNotionalPercent: z.number().finite().positive().max(100).default(10),
     riskRewardMin: z.number().finite().min(1).max(10).default(1.5),
     cooldownAfterLossMinutes: z.number().int().min(1).max(1440).default(30),
-    maxLeverage: z.number().int().min(1).max(20).default(20),
-    defaultLeverage: z.number().int().min(1).max(20).default(10),
+    maxLeverage: z.number().int().min(1).max(20).default(10),
+    defaultLeverage: z.number().int().min(1).max(20).default(3),
     volatilityThreshold: z.number().finite().positive().max(1).default(0.05),
   }),
   signals: z.object({
@@ -322,8 +336,21 @@ export function parseConfig(env: Env = process.env): AppConfig {
       codexPath: envString(env, 'CODEX_PATH', 'codex'),
       geminiPath: envString(env, 'GEMINI_PATH', 'gemini'),
     },
+    aiValidation: {
+      enabled: envBoolean(env, 'AI_VALIDATION_ENABLED', true),
+      requireRealCliInLive: envBoolean(env, 'AI_REQUIRE_REAL_CLI_LIVE', true),
+      realCliVetoScore: envNumber(env, 'AI_REAL_CLI_VETO_SCORE', 25),
+      realCliRiskVetoCount: envNumber(env, 'AI_REAL_CLI_RISK_VETO_COUNT', 2),
+      thresholds: {
+        safe: envNumber(env, 'AI_MIN_SCORE_SAFE', 78),
+        swing: envNumber(env, 'AI_MIN_SCORE_SWING', 68),
+        investing: envNumber(env, 'AI_MIN_SCORE_INVESTING', 65),
+        aggressive: envNumber(env, 'AI_MIN_SCORE_AGGRESSIVE', 58),
+        scalping: envNumber(env, 'AI_MIN_SCORE_SCALPING', 65),
+      },
+    },
     trading: {
-      pairs: envCsv(env, 'TRADING_PAIRS', ['BTCUSDT', 'ETHUSDT', 'SOLUSDT']).map((pair) => pair.toUpperCase()),
+      pairs: envCsv(env, 'TRADING_PAIRS', ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XAUUSDT']).map((pair) => pair.toUpperCase()),
       defaultTimeframe: envString(env, 'DEFAULT_TIMEFRAME', '15m'),
       secondaryTimeframe: envString(env, 'SECONDARY_TIMEFRAME', '1h'),
       trendTimeframe: envString(env, 'TREND_TIMEFRAME', '4h'),
@@ -331,21 +358,21 @@ export function parseConfig(env: Env = process.env): AppConfig {
     },
     dryRun: {
       balance: envNumber(env, 'DRY_RUN_BALANCE', 10000),
-      leverage: envNumber(env, 'DRY_RUN_LEVERAGE', 10),
+      leverage: envNumber(env, 'DRY_RUN_LEVERAGE', 3),
       feeRate: envNumber(env, 'DRY_RUN_FEE_RATE', 0.0004),
       slippage: envNumber(env, 'DRY_RUN_SLIPPAGE', 0.0002),
       restoreOpenPositions: envBoolean(env, 'DRYRUN_RESTORE_OPEN_POSITIONS', true),
       strictRestore: envBoolean(env, 'DRYRUN_STRICT_RESTORE', false),
     },
     risk: {
-      maxDailyLossPercent: envNumber(env, 'MAX_DAILY_LOSS_PERCENT', 5),
+      maxDailyLossPercent: envNumber(env, 'MAX_DAILY_LOSS_PERCENT', 3),
       maxOpenPositions: envNumber(env, 'MAX_OPEN_POSITIONS', 3),
-      maxPositionSizePercent: envNumber(env, 'MAX_POSITION_SIZE_PERCENT', 10),
+      maxPositionSizePercent: envNumber(env, 'MAX_POSITION_SIZE_PERCENT', 1),
       maxPositionNotionalPercent: envNumber(env, 'MAX_POSITION_NOTIONAL_PERCENT', 10),
       riskRewardMin: envNumber(env, 'RISK_REWARD_MIN', 1.5),
       cooldownAfterLossMinutes: envNumber(env, 'COOLDOWN_AFTER_LOSS_MINUTES', 30),
-      maxLeverage: envNumber(env, 'MAX_LEVERAGE', 20),
-      defaultLeverage: envNumber(env, 'DEFAULT_LEVERAGE', 10),
+      maxLeverage: envNumber(env, 'MAX_LEVERAGE', 10),
+      defaultLeverage: envNumber(env, 'DEFAULT_LEVERAGE', 3),
       volatilityThreshold: envNumber(env, 'VOLATILITY_THRESHOLD', 0.05),
     },
     signals: {

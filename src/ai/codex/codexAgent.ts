@@ -1,35 +1,36 @@
 import { runCLI, parseCLIResponse } from '../shared/cliRunner';
 import { createLogger } from '../../utils/logger';
-import type { TradingSignal, AgentResult } from '../../utils/types';
+import { getTradingPairProfile, type TradingSignal, type AgentResult } from '../../utils/types';
+import { config } from '../../config';
 
 const log = createLogger('codex-cli');
 
 // =============================================
 // CODEX CLI AGENT
 // =============================================
-// Invokes the Codex CLI as a subprocess via stdin pipe.
+// Invokes Codex CLI using its documented non-interactive `codex exec` mode.
 // No API key required when using local or already-authenticated sessions.
 //
 // Supported invocation styles (tried in order):
-//   1. codex                  (global install, stdin mode)
-//   2. npx @openai/codex      (npx fallback)
+//   codex exec <prompt>      (non-interactive automation mode)
 //
 // Authentication (one-time setup, no key in .env needed):
 //   codex auth login          (browser-based OAuth)
 //   OR set OPENAI_API_KEY if you have one
 //
-// Prompt format sent via stdin:
+// Prompt format sent as the non-interactive task argument:
 //   The CLI receives the full structured prompt and must reply with:
 //     SCORE: <0-100>
 //     JOURNAL: <one sentence>
 //     RISK: <flag>    (repeat as needed, omit if none)
 // =============================================
 
-/** Codex invocation candidates — stdin pipe is the most reliable. */
-const CODEX_CANDIDATES = [
-  { cmd: 'codex', args: ['--quiet'] },
-  { cmd: 'npx', args: ['--yes', '@openai/codex', '--quiet'] },
-];
+/** Build a non-interactive Codex invocation. OpenAI documents `codex exec` for shell workflows. */
+function codexCandidates() {
+  return [
+    { cmd: config.ai.codexPath, args: ['exec', '--ephemeral', '--ignore-rules', '--skip-git-repo-check'], promptMode: 'arg' as const },
+  ];
+}
 
 export class CodexTradingAgent {
   readonly name = 'CodexCLIAgent';
@@ -40,7 +41,7 @@ export class CodexTradingAgent {
     const prompt = buildCodexPrompt(signal);
 
     const { output, usedCommand, fromFallback } = await runCLI(
-      CODEX_CANDIDATES,
+      codexCandidates(),
       prompt,
       deterministicFallback,
     );
@@ -56,7 +57,7 @@ export class CodexTradingAgent {
       `Codex analysis for ${signal.pair} ${signal.direction} at ${signal.entry.toFixed(2)}.`,
     );
 
-    const flags = parsed.risks;
+    const flags = parsed.risks.map((risk) => `RISK: ${risk}`);
     if (fromFallback) flags.push('INFO: Codex CLI unavailable — deterministic analysis used');
 
     return {
@@ -64,6 +65,8 @@ export class CodexTradingAgent {
       analysis: parsed.journal,
       score: parsed.score,
       flags,
+      available: !fromFallback,
+      isFallback: fromFallback,
     };
   }
 }
@@ -74,11 +77,12 @@ function buildCodexPrompt(s: TradingSignal): string {
   const v = s.volumeAnalysis;
   const p = s.patternAnalysis;
   const i = s.indicators;
+  const profile = getTradingPairProfile(s.pair);
 
-  return `You are a quant trading analyst. Evaluate this crypto futures signal and reply ONLY in the exact format below — no extra text.
+  return `You are a quant trading analyst. Evaluate this Binance USDⓈ-M perpetual futures signal (crypto or TradFi) and reply ONLY in the exact format below — no extra text.
 
 SIGNAL
-Pair: ${s.pair} | Direction: ${s.direction} | Entry: ${s.entry.toFixed(4)}
+Pair: ${s.pair} | Asset: ${profile.displayName} | Asset class: ${profile.assetClass} | Direction: ${s.direction} | Entry: ${s.entry.toFixed(4)}
 Stop Loss: ${s.stopLoss.toFixed(4)} | Take Profit: ${s.takeProfit.toFixed(4)} | RR: ${s.riskReward.toFixed(2)}:1
 Confluence confidence: ${s.confidence}%
 

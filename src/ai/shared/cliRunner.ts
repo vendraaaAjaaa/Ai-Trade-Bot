@@ -16,24 +16,33 @@ export interface CLIResult {
   fromFallback: boolean;
 }
 
+export interface CLICandidate {
+  cmd: string;
+  args: string[];
+  /** Modern Codex/Gemini automation modes accept the prompt as a positional/-p argument. */
+  promptMode?: 'stdin' | 'arg';
+}
+
 /**
  * Tries every candidate command in order.
- * Pipes the prompt via STDIN — the most reliable cross-version approach
- * for both `codex` and `gemini` CLIs.
+ * Supports both stdin and explicit non-interactive argument modes.
+ * Codex uses `codex exec <prompt>`; Gemini uses `gemini -p <prompt>`.
  *
  * Returns the first successful response, or falls back to deterministic
  * rule-based text if nothing works.
  */
 export async function runCLI(
-  candidates: { cmd: string; args: string[] }[],
+  candidates: CLICandidate[],
   prompt: string,
   fallbackFn: (prompt: string) => string,
   opts: CLIRunnerOptions = {},
 ): Promise<CLIResult> {
   const { timeoutMs = 45_000, extraEnv = {} } = opts;
 
-  for (const { cmd, args } of candidates) {
-    const result = await trySpawn(cmd, args, prompt, timeoutMs, extraEnv);
+  for (const { cmd, args, promptMode = 'stdin' } of candidates) {
+    const effectiveArgs = promptMode === 'arg' ? [...args, prompt] : args;
+    const stdinData = promptMode === 'stdin' ? prompt : '';
+    const result = await trySpawn(cmd, effectiveArgs, stdinData, timeoutMs, extraEnv);
     if (result !== null) {
       return { output: result, usedCommand: cmd, fromFallback: false };
     }
@@ -102,8 +111,8 @@ function trySpawn(
       resolve(trimmed);
     });
 
-    // Write prompt to stdin, then close it so the CLI knows input is done
-    child.stdin.write(stdinData, 'utf8');
+    // Close stdin even for argument-mode CLIs so they cannot wait for an interactive prompt.
+    if (stdinData) child.stdin.write(stdinData, 'utf8');
     child.stdin.end();
   });
 }

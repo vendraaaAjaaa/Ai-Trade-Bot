@@ -11,6 +11,11 @@ interface SocketState {
   replayTrade: any | null;
 }
 
+interface SocketTokenResponse {
+  token: string;
+  expiresAt: number;
+}
+
 export function useSocket() {
   const socketRef = useRef<Socket | null>(null);
   const [state, setState] = useState<SocketState>({
@@ -22,44 +27,87 @@ export function useSocket() {
   });
 
   useEffect(() => {
-    const socket = io(API_URL, {
-      transports: ['websocket', 'polling'],
-      reconnectionDelay: 1000,
-      reconnectionAttempts: 10,
-    });
+    let disposed = false;
 
-    socketRef.current = socket;
+    async function fetchSocketToken(): Promise<string> {
+      const tokenResponse = await fetch('/api/socket-token', {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (!tokenResponse.ok) throw new Error('Socket token request failed');
+      const { token } = await tokenResponse.json() as SocketTokenResponse;
+      return token;
+    }
 
-    socket.on('connect', () => {
-      setState((s) => ({ ...s, isConnected: true }));
-    });
+    async function connect(): Promise<void> {
+      try {
+        // The browser receives only a one-minute HMAC token. The long-lived backend
+        // bearer secret remains server-side in the Next.js API route.
+        const token = await fetchSocketToken();
+        if (disposed) return;
 
-    socket.on('disconnect', () => {
-      setState((s) => ({ ...s, isConnected: false }));
-    });
+        const socket = io(API_URL, {
+          auth: { token },
+          transports: ['websocket', 'polling'],
+          reconnectionDelay: 1000,
+          reconnectionAttempts: 10,
+        });
 
-    socket.on('signal', (signal: any) => {
-      setState((s) => ({ ...s, lastSignal: signal }));
-    });
+        socketRef.current = socket;
 
-    socket.on('position_opened', (position: any) => {
-      setState((s) => ({ ...s, lastPosition: position }));
-    });
+        socket.on('connect', () => {
+          setState((s) => ({ ...s, isConnected: true }));
+        });
 
-    socket.on('position_closed', (data: any) => {
-      setState((s) => ({ ...s, lastPosition: data.position }));
-    });
+        socket.on('disconnect', () => {
+          setState((s) => ({ ...s, isConnected: false }));
+        });
 
-    socket.on('replay_candle', (data: any) => {
-      setState((s) => ({ ...s, replayCandle: data }));
-    });
+        let refreshingAuth = false;
+        socket.on('connect_error', () => {
+          setState((s) => ({ ...s, isConnected: false }));
+          if (disposed || refreshingAuth) return;
+          refreshingAuth = true;
+          void fetchSocketToken()
+            .then((freshToken) => {
+              if (disposed) return;
+              socket.auth = { token: freshToken };
+              if (!socket.connected) socket.connect();
+            })
+            .finally(() => { refreshingAuth = false; });
+        });
 
-    socket.on('replay_trade', (trade: any) => {
-      setState((s) => ({ ...s, replayTrade: trade }));
-    });
+        socket.on('signal', (signal: any) => {
+          setState((s) => ({ ...s, lastSignal: signal }));
+        });
+
+        socket.on('position_opened', (data: any) => {
+          setState((s) => ({ ...s, lastPosition: data?.position ?? data }));
+        });
+
+        socket.on('position_closed', (data: any) => {
+          setState((s) => ({ ...s, lastPosition: data.position }));
+        });
+
+        socket.on('replay_candle', (data: any) => {
+          setState((s) => ({ ...s, replayCandle: data }));
+        });
+
+        socket.on('replay_trade', (trade: any) => {
+          setState((s) => ({ ...s, replayTrade: trade }));
+        });
+      } catch {
+        if (!disposed) setState((s) => ({ ...s, isConnected: false }));
+      }
+    }
+
+    void connect();
 
     return () => {
-      socket.disconnect();
+      disposed = true;
+      socketRef.current?.disconnect();
+      socketRef.current = null;
     };
   }, []);
 

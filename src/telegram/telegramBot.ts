@@ -9,17 +9,15 @@ import { sessionFilter } from '../session/sessionFilter';
 import { frequencyLimiter } from '../strategy/frequencyLimiter';
 import { strategyManager } from '../strategy/strategyModes';
 import type { TradingSignal, Position } from '../utils/types';
-import type { RegimeAnalysis, NoTradeDecision, LossStreakState } from '../utils/types2';
+import type { RegimeAnalysis, LossStreakState } from '../utils/types2';
 import type { EnrichedSignal } from '../signals/signalEngine';
-import type { EmergencyCloseFailureAlert } from '../alerts/operatorAlert';
+import type { EmergencyCloseFailureAlert, LiveStateDegradedAlert } from '../alerts/operatorAlert';
 
 const log = createLogger('telegram-v2');
 
 export class TelegramNotifier {
   private bot: TelegramBot | null = null;
   private chatId: string;
-  private noTradeCount = 0;
-  private lastNoTradeAlert = 0;
 
   constructor() {
     this.chatId = config.telegram.chatId;
@@ -39,7 +37,7 @@ export class TelegramNotifier {
 
     this.bot.onText(/\/status/, async () => {
       const metrics = await performanceAnalytics.getMetrics(undefined, undefined, undefined, config.trading.mode);
-      const wallet = dryRunExecutor.getWallet();
+      const wallet = await this.getOperationalWallet();
       const session = sessionFilter.getCurrentSession();
       const streak = await frequencyLimiter.getLossStreakState();
       const freq = await frequencyLimiter.getFrequencyState(strategyManager.getMode());
@@ -55,7 +53,7 @@ export class TelegramNotifier {
         `Balance: \`$${wallet.balance.toFixed(2)}\`\n` +
         `Equity: \`$${wallet.equity.toFixed(2)}\`\n` +
         `Daily PnL: \`${wallet.dailyPnl >= 0 ? '+' : ''}$${wallet.dailyPnl.toFixed(2)}\`\n` +
-        `Open: \`${dryRunExecutor.getOpenPositions().length}\`\n\n` +
+        `Open: \`${wallet.openPositions}\`\n\n` +
         `🎯 *Today*\n` +
         `Trades: ${freq.tradesToday}/${freq.maxTradesDay}\n` +
         `Loss streak: ${streak.consecutiveLosses}\n` +
@@ -97,7 +95,7 @@ export class TelegramNotifier {
     });
 
     this.bot.onText(/\/signals/, async () => {
-      const signals = await signalEngine.getAllLatestSignals();
+      const signals = await signalEngine.getAllLatestExecutableSignals();
       if (!signals.length) {
         await this.sendMessage('📭 No active signals. System is being selective.');
         return;
@@ -110,7 +108,7 @@ export class TelegramNotifier {
         `*Commands*\n\n` +
         `/status — Full platform status\n` +
         `/regime — Current market regimes\n` +
-        `/signals — Active signals\n` +
+        `/signals — Latest execution-valid signals\n` +
         `/mode <name> — Change strategy mode\n` +
         `   scalping, swing, investing, safe, aggressive\n` +
         `/help — This message`, true);
@@ -141,20 +139,6 @@ export class TelegramNotifier {
       `📐 RR: \`${signal.riskReward.toFixed(2)}:1\`\n\n` +
       `*Reasons:*\n${signal.reasons.slice(0, 4).map((r) => `• ${r}`).join('\n')}\n\n` +
       `_${signal.aiValidation?.journal?.slice(0, 200) ?? ''}_`, true);
-  }
-
-  async sendNoTradeAlert(pair: string, decision: NoTradeDecision): Promise<void> {
-    this.noTradeCount++;
-    // Throttle no-trade alerts to once per 10 minutes
-    if (Date.now() - this.lastNoTradeAlert < 10 * 60 * 1000) return;
-    this.lastNoTradeAlert = Date.now();
-
-    await this.sendMessage(
-      `🤚 *NO TRADE — ${pair}*\n\n` +
-      `Reason: _${decision.primaryReason}_\n` +
-      `Category: \`${decision.category.toUpperCase()}\`\n` +
-      `Resume when: ${decision.resumeCondition}\n\n` +
-      `_"The best trade is often the trade you do NOT take."_`, true);
   }
 
   async sendRegimeAlert(pair: string, regime: RegimeAnalysis): Promise<void> {
@@ -212,10 +196,24 @@ export class TelegramNotifier {
       `Last error: \`${event.lastErrorMessage ?? 'unknown'}\``, true);
   }
 
+  async sendLiveStateDegraded(event: LiveStateDegradedAlert): Promise<void> {
+    await this.sendMessage(
+      `🚨 *CRITICAL: LIVE STATE DEGRADED*\n\n` +
+      `Live trading has been disabled by circuit breaker.\n` +
+      `Reconcile Binance exchange state with the database before reset.\n\n` +
+      `Reason: \`${event.reason}\`\n` +
+      `Pair: \`${event.pair}\`\n` +
+      `Direction: \`${event.direction}\`\n` +
+      `Quantity: \`${event.quantity}\`\n` +
+      `Order ID: \`${event.exchangeOrderId ?? 'unknown'}\`\n` +
+      `Timestamp: \`${new Date(event.timestamp).toISOString()}\`\n` +
+      `Last error: \`${event.lastErrorMessage ?? 'unknown'}\``, true);
+  }
+
   async sendDailyReport(): Promise<void> {
     const today = new Date(); today.setHours(0, 0, 0, 0);
     const metrics = await performanceAnalytics.getMetrics(undefined, today.getTime(), Date.now(), config.trading.mode);
-    const wallet = dryRunExecutor.getWallet();
+    const wallet = await this.getOperationalWallet();
     const freq = await frequencyLimiter.getFrequencyState(strategyManager.getMode());
 
     await this.sendMessage(
@@ -229,6 +227,37 @@ export class TelegramNotifier {
       `Profit Factor: ${metrics.profitFactor.toFixed(2)}\n` +
       `Max Drawdown: $${metrics.maxDrawdown.toFixed(2)}\n\n` +
       `_Quality over quantity. Discipline is the edge._`, true);
+  }
+
+  private async getOperationalWallet(): Promise<{ balance: number; equity: number; dailyPnl: number; openPositions: number }> {
+    if (config.trading.mode !== 'live') {
+      const wallet = dryRunExecutor.getWallet();
+      return {
+        balance: wallet.balance,
+        equity: wallet.equity,
+        dailyPnl: wallet.dailyPnl,
+        openPositions: dryRunExecutor.getOpenPositions().length,
+      };
+    }
+
+    // Dynamic imports avoid the liveExecutor -> operatorAlert -> telegramNotifier
+    // module cycle while still making Telegram status reflect the real live account.
+    const [{ liveExecutor }, { livePositionMonitor }, { riskManager }] = await Promise.all([
+      import('../execution/live/liveExecutor'),
+      import('../execution/live/livePositionMonitor'),
+      import('../risk/riskManager'),
+    ]);
+    const [wallet, positions, risk] = await Promise.all([
+      liveExecutor.getWalletSnapshot(),
+      livePositionMonitor.getOpenPositions(),
+      riskManager.getCurrentState(),
+    ]);
+    return {
+      balance: wallet.balance,
+      equity: wallet.equity,
+      dailyPnl: risk.dailyPnl,
+      openPositions: positions.length,
+    };
   }
 
   async sendMessage(text: string, parseMarkdown = false): Promise<void> {

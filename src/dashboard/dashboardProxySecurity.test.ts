@@ -33,4 +33,18 @@ describe('dashboard proxy security', () => {
     expect(proxy.includes('BACKEND_PROXY_ROUTES')).toBe(true);
     expect(proxy.includes('new URL(backendPath')).toBe(true);
   });
+
+  it('uses short-lived socket tokens without exposing the long-lived dashboard secret to browser code', () => {
+    const hook = readRepoFile('dashboard/hooks/useSocket.ts');
+    const tokenRoute = readRepoFile('dashboard/pages/api/socket-token.ts');
+    const backend = readRepoFile('src/dashboard/apiServer.ts');
+
+    expect(hook.includes("fetch('/api/socket-token'")).toBe(true);
+    expect(hook.includes('DASHBOARD_API_TOKEN')).toBe(false);
+    expect(tokenRoute.includes("createHmac('sha256'")).toBe(true);
+    expect(tokenRoute.includes("process.env['DASHBOARD_API_TOKEN']")).toBe(true);
+    expect(backend.includes('io.use((socket, next)')).toBe(true);
+    expect(backend.includes("socket.handshake.auth?.['token']")).toBe(true);
+  });
+
 });

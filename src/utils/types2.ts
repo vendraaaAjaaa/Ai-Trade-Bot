@@ -168,7 +168,7 @@ export interface NoTradeDecision {
   shouldSkip: boolean;
   reasons: string[];
   primaryReason: string;
-  category: 'regime' | 'quality' | 'session' | 'frequency' | 'cooldown' | 'consensus' | 'patience' | 'risk';
+  category: 'regime' | 'quality' | 'session' | 'frequency' | 'cooldown' | 'confidence' | 'mtf' | 'ai' | 'consensus' | 'patience' | 'rr' | 'risk' | 'execution';
   resumeCondition: string;
 }
 

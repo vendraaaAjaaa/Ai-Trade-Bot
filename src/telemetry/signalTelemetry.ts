@@ -39,6 +39,7 @@ const RejectionKeys: Record<RejectionCategory, () => string> = {
   quality:    () => `telemetry:rejected:quality:${today()}`,
   confidence: () => `telemetry:rejected:confidence:${today()}`,
   mtf:        () => `telemetry:rejected:mtf:${today()}`,
+  ai:         () => `telemetry:rejected:ai:${today()}`,
   patience:   () => `telemetry:rejected:patience:${today()}`,
   consensus:  () => `telemetry:rejected:consensus:${today()}`,
   risk:       () => `telemetry:rejected:risk:${today()}`,
@@ -168,7 +169,7 @@ export async function getAnalyticsSnapshot(): Promise<SignalAnalyticsSnapshot> {
   try {
     const categories: RejectionCategory[] = [
       'frequency', 'regime', 'session', 'quality', 'confidence',
-      'mtf', 'patience', 'consensus', 'risk', 'rr',
+      'mtf', 'ai', 'patience', 'consensus', 'risk', 'rr',
     ];
 
     const [evaluatedStr, approvedStr, rejectedStr, ...rejCounts] = await Promise.all([

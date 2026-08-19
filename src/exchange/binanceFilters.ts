@@ -65,6 +65,9 @@ interface BinanceExchangeInfo {
 
 interface BinanceSymbolInfo {
   symbol: string;
+  status?: string;
+  contractType?: string;
+  quoteAsset?: string;
   filters: BinanceFilter[];
 }
 
@@ -112,6 +115,47 @@ export class BinanceFilterService {
     return filters;
   }
 
+  /**
+   * Fail fast when a configured symbol is unavailable in the currently selected
+   * Binance environment. This matters for TradFi contracts such as XAUUSDT,
+   * whose availability can differ by environment/region.
+   */
+  async validateConfiguredSymbols(pairs: readonly TradingPair[]): Promise<void> {
+    const response = await axios.get<BinanceExchangeInfo>(`${this.baseUrl}/fapi/v1/exchangeInfo`, { timeout: 10000 });
+    const now = Date.now();
+
+    for (const pair of pairs) {
+      const symbol = response.data.symbols.find((item) => item.symbol === pair);
+      if (!symbol) {
+        throw new OrderFormatError(`${pair}: not available in the configured Binance USD-M Futures environment`);
+      }
+      if (symbol.status && symbol.status !== 'TRADING') {
+        throw new OrderFormatError(`${pair}: exchange status is ${symbol.status}, expected TRADING`);
+      }
+      const allowedContractTypes =
+          pair === 'XAUUSDT'
+            ? ['PERPETUAL', 'TRADIFI_PERPETUAL']
+            : ['PERPETUAL'];
+
+        if (
+          symbol.contractType &&
+          !allowedContractTypes.includes(symbol.contractType)
+        ) {
+          throw new OrderFormatError(
+            `${pair}: unsupported contract type ${symbol.contractType}; expected one of ${allowedContractTypes.join(', ')}`
+          );
+        }
+      if (symbol.quoteAsset && symbol.quoteAsset !== 'USDT') {
+        throw new OrderFormatError(`${pair}: quote asset is ${symbol.quoteAsset}, expected USDT`);
+      }
+
+      const filters = this.parseSymbolFilters(pair, symbol);
+      this.cache.set(pair, { filters, expiresAt: now + FILTER_CACHE_TTL_MS });
+    }
+
+    log.info({ pairs, environment: config.binance.testnet ? 'testnet' : 'production' }, 'Validated configured Binance Futures symbols');
+  }
+
   async normalizeMarketOrder(pair: TradingPair, requestedQuantity: number, referencePrice: number): Promise<NormalizedQuantity> {
     const filters = await this.getSymbolFilters(pair);
     const lot = this.usableMarketLot(filters);
@@ -151,12 +195,16 @@ export class BinanceFilterService {
       throw new OrderFormatError(`${pair}: missing exchangeInfo symbol filters`);
     }
 
+    return this.parseSymbolFilters(pair, symbol);
+  }
+
+  private parseSymbolFilters(pair: TradingPair, symbol: BinanceSymbolInfo): SymbolFilters {
     const priceFilter = symbol.filters.find((filter) => filter.filterType === 'PRICE_FILTER');
     const lotSize = symbol.filters.find((filter) => filter.filterType === 'LOT_SIZE');
     const marketLotSize = symbol.filters.find((filter) => filter.filterType === 'MARKET_LOT_SIZE');
     const minNotional = symbol.filters.find((filter) => filter.filterType === 'MIN_NOTIONAL' || filter.filterType === 'NOTIONAL');
 
-    const parsed = {
+    const parsed: SymbolFilters = {
       symbol: pair,
       priceFilter: this.parsePriceFilter(pair, priceFilter),
       lotSize: this.parseQuantityFilter(pair, lotSize, 'LOT_SIZE'),

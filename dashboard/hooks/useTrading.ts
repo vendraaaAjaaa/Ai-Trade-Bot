@@ -34,9 +34,10 @@ export function useTrading(pollMs = 5000) {
       apiClient.getQualities(),
       apiClient.getSession(),
       apiClient.getFrequency(),
+      apiClient.getRejectedSignals(100),
     ]);
 
-    const [w, p, m, s, r, d, h, c, reg, qual, sess, freq] = results;
+    const [w, p, m, s, r, d, h, c, reg, qual, sess, freq, rejected] = results;
     if (w.status === 'fulfilled') setWallet(w.value.wallet);
     if (p.status === 'fulfilled') setPositions(p.value.positions || []);
     if (m.status === 'fulfilled') setMetrics(m.value.metrics);
@@ -49,6 +50,7 @@ export function useTrading(pollMs = 5000) {
     if (qual.status === 'fulfilled') setQualities((qual.value as any).scores || {});
     if (sess.status === 'fulfilled') setSession((sess.value as any).session);
     if (freq.status === 'fulfilled') setFrequency(freq.value);
+    if (rejected.status === 'fulfilled') setNoTrades((rejected.value as any).rejections || []);
 
     setLoading(false);
   }, []);
@@ -76,7 +78,11 @@ export function useTrading(pollMs = 5000) {
   }, [fetchAll, fetchReviews, fetchTradeHistory, pollMs]);
 
   const addNoTrade = useCallback((entry: any) => {
-    setNoTrades((prev) => [entry, ...prev].slice(0, 50));
+    setNoTrades((prev) => {
+      const key = `${entry.id ?? ''}:${entry.pair ?? ''}:${entry.timestamp ?? ''}:${entry.decision?.primaryReason ?? ''}`;
+      const next = [entry, ...prev.filter((item) => `${item.id ?? ''}:${item.pair ?? ''}:${item.timestamp ?? ''}:${item.decision?.primaryReason ?? ''}` !== key)];
+      return next.slice(0, 100);
+    });
   }, []);
 
   const closePosition = useCallback(async (id: string) => {

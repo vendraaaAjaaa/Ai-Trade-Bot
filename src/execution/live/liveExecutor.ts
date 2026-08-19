@@ -1,19 +1,13 @@
 /**
- * =============================================
- * LIVE_EXECUTOR — Phase 8 Protective-Order Fail Closed
- * =============================================
+ * LIVE_EXECUTOR — fail-closed live execution.
  *
- * Changes from Phase 8:
- *   - Live execution returns explicit status codes for protection and emergency-close outcomes.
- *   - Binance orders use exchange filters for quantity and price formatting.
- *   - Failed SL/TP creation triggers a reduce-only emergency close attempt.
- *   - Phase 9 reconciles market fills from exchange data and trips a kill switch
- *     when emergency close fails.
- *
- * Safety preserved:
- *   - riskManager.assessSignal() remains mandatory before every live order.
- *   - Stop-loss and take-profit orders are not downgraded to warnings.
- *   - reduceOnly is used for protective and emergency-close orders.
+ * Safety properties:
+ *   - risk assessment + atomic capacity reservation before entry
+ *   - deterministic client order IDs for idempotent reconciliation
+ *   - Binance clock offset + recvWindow on signed requests
+ *   - ambiguous entry responses trip the circuit breaker rather than retrying blindly
+ *   - SL/TP failure triggers reduce-only emergency close
+ *   - protected positions are durable before normal trading continues
  */
 
 import axios from 'axios';
@@ -27,6 +21,8 @@ import { db } from '../../database/connection';
 import { binanceFilterService, BinanceFilterService } from '../../exchange/binanceFilters';
 import { liveCircuitBreaker } from './liveCircuitBreaker';
 import { operatorAlertService, type OperatorAlertService } from '../../alerts/operatorAlert';
+import { frequencyLimiter } from '../../strategy/frequencyLimiter';
+import { redis, CacheKeys } from '../../redis/client';
 import type { TradingSignal, Position, TradingPair, OrderSide, RiskAssessment } from '../../utils/types';
 import type { LiveCircuitBreaker, LiveCircuitBreakerState, LiveCircuitBreakerTripInput } from './liveCircuitBreaker';
 
@@ -34,7 +30,9 @@ const log = createLogger('live-executor');
 
 export type LiveExecutionStatus =
   | 'EXECUTED_WITH_PROTECTION'
+  | 'EXECUTED_WITH_PROTECTION_STATE_DEGRADED'
   | 'EXECUTION_FAILED'
+  | 'EXECUTION_STATE_UNKNOWN'
   | 'PROTECTION_FAILED_POSITION_CLOSED'
   | 'EMERGENCY_CLOSE_FAILED';
 
@@ -47,11 +45,51 @@ export interface LiveExecutionResult {
 
 interface BinanceAccountAsset {
   asset: string;
-  availableBalance: string;
+  availableBalance?: string;
+  walletBalance?: string;
 }
 
 interface BinanceAccountResponse {
   assets?: BinanceAccountAsset[];
+  totalWalletBalance?: string;
+  totalMarginBalance?: string;
+  totalUnrealizedProfit?: string;
+  availableBalance?: string;
+}
+
+export interface LiveWalletSnapshot {
+  balance: number;
+  equity: number;
+  availableBalance: number;
+  unrealizedPnl: number;
+  mode: 'live';
+}
+
+export interface BinancePositionRisk {
+  symbol: string;
+  positionAmt: string;
+  entryPrice?: string;
+  breakEvenPrice?: string;
+  markPrice?: string;
+  unRealizedProfit?: string;
+  unrealizedProfit?: string;
+  liquidationPrice?: string;
+  leverage?: string;
+  positionSide?: string;
+  updateTime?: number;
+}
+
+export interface BinanceUserTrade {
+  symbol?: string;
+  orderId?: number | string;
+  price?: string;
+  qty?: string;
+  quoteQty?: string;
+  commission?: string;
+  commissionAsset?: string;
+  realizedPnl?: string;
+  time?: number;
+  side?: string;
 }
 
 type BinanceApiResponse = Record<string, unknown>;
@@ -61,6 +99,12 @@ type SignedRequestFn = (method: HttpMethod, endpoint: string, params: Record<str
 interface LiveRiskManager {
   assessSignal(signal: TradingSignal, balance: number): Promise<RiskAssessment>;
   onPositionOpened(): Promise<void>;
+  reservePositionSlot?(): Promise<boolean>;
+  releasePositionSlot?(): Promise<void>;
+}
+
+interface LiveFrequencyLimiter {
+  recordTrade(): Promise<void>;
 }
 
 export interface ReconciledFill {
@@ -72,14 +116,38 @@ export interface ReconciledFill {
   raw: BinanceApiResponse;
 }
 
+export interface LiveOrderMetadata {
+  entryOrderId?: string;
+  entryClientOrderId: string;
+  stopOrderId?: string;
+  stopClientOrderId: string;
+  takeProfitOrderId?: string;
+  takeProfitClientOrderId: string;
+}
+
+interface ProtectiveOrders {
+  stop: BinanceApiResponse;
+  takeProfit: BinanceApiResponse;
+  stopClientOrderId: string;
+  takeProfitClientOrderId: string;
+}
+
 export interface LiveExecutorOptions {
   filterService?: BinanceFilterService;
   signedRequest?: SignedRequestFn;
   risk?: LiveRiskManager;
-  persistPosition?: (position: Position) => Promise<void>;
+  persistPosition?: (position: Position, metadata?: LiveOrderMetadata) => Promise<void>;
   baseUrl?: string;
   circuitBreaker?: Pick<LiveCircuitBreaker, 'assertCanTrade' | 'trip'>;
   alertService?: OperatorAlertService;
+  frequency?: LiveFrequencyLimiter;
+}
+
+class AmbiguousExecutionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AmbiguousExecutionError';
+  }
 }
 
 export class LiveExecutor extends EventEmitter {
@@ -87,9 +155,12 @@ export class LiveExecutor extends EventEmitter {
   private readonly filterService: BinanceFilterService;
   private readonly signedRequestOverride?: SignedRequestFn;
   private readonly risk: LiveRiskManager;
-  private readonly persistPositionOverride?: (position: Position) => Promise<void>;
+  private readonly persistPositionOverride?: (position: Position, metadata?: LiveOrderMetadata) => Promise<void>;
   private readonly circuitBreaker: Pick<LiveCircuitBreaker, 'assertCanTrade' | 'trip'>;
   private readonly alertService: OperatorAlertService;
+  private readonly frequency: LiveFrequencyLimiter;
+  private serverTimeOffsetMs = 0;
+  private lastServerTimeSyncAt = 0;
 
   constructor(options: LiveExecutorOptions = {}) {
     super();
@@ -102,6 +173,20 @@ export class LiveExecutor extends EventEmitter {
     this.persistPositionOverride = options.persistPosition;
     this.circuitBreaker = options.circuitBreaker ?? liveCircuitBreaker;
     this.alertService = options.alertService ?? operatorAlertService;
+    this.frequency = options.frequency ?? frequencyLimiter;
+  }
+
+  async initialize(): Promise<void> {
+    if (config.trading.mode !== 'live' || this.signedRequestOverride) return;
+    await this.syncServerTime();
+
+    // This executor deliberately implements One-way Mode semantics (positionSide=BOTH
+    // with reduceOnly exits). Refuse startup instead of placing malformed/ambiguous
+    // orders on an account configured for Hedge Mode.
+    const positionMode = await this.signedRequest('GET', '/fapi/v1/positionSide/dual', {});
+    if (positionMode['dualSidePosition'] === true || positionMode['dualSidePosition'] === 'true') {
+      throw new Error('Binance Hedge Mode is enabled. LiveExecutor requires One-way Mode; change account position mode before starting live trading.');
+    }
   }
 
   async executeSignal(signal: TradingSignal, balance: number): Promise<LiveExecutionResult> {
@@ -110,6 +195,44 @@ export class LiveExecutor extends EventEmitter {
       return { status: 'EXECUTION_FAILED', position: null, reason: 'Trading mode is not live' };
     }
 
+    const lockKey = CacheKeys.liveExecutionLock(signal.pair);
+    const lockToken = crypto.randomBytes(18).toString('hex');
+    let lockHeld = false;
+
+    try {
+      lockHeld = await redis.acquireLock(lockKey, lockToken, 300);
+    } catch (err) {
+      log.error({ err, pair: signal.pair }, 'Live per-symbol execution lock unavailable; refusing entry');
+      return { status: 'EXECUTION_FAILED', position: null, reason: 'Live per-symbol execution lock unavailable' };
+    }
+
+    if (!lockHeld) {
+      return {
+        status: 'EXECUTION_FAILED',
+        position: null,
+        reason: `Another live execution for ${signal.pair} is already in flight`,
+      };
+    }
+
+    try {
+      return await this.executeSignalWithSymbolLock(signal, balance);
+    } finally {
+      try {
+        await redis.releaseLock(lockKey, lockToken);
+      } catch (releaseError) {
+        log.error({ err: releaseError, pair: signal.pair }, 'Failed to release live per-symbol execution lock; tripping circuit breaker');
+        await this.circuitBreaker.trip({
+          reason: 'Live per-symbol execution lock release failed',
+          pair: signal.pair,
+          direction: signal.direction,
+          quantity: 0,
+          lastErrorMessage: this.errorMessage(releaseError),
+        });
+      }
+    }
+  }
+
+  private async executeSignalWithSymbolLock(signal: TradingSignal, balance: number): Promise<LiveExecutionResult> {
     const breaker = await this.canTradeWithCircuitBreaker();
     if (!breaker.allowed) {
       log.error({ state: breaker.state, pair: signal.pair }, 'Live: Trade rejected by active circuit breaker');
@@ -120,36 +243,97 @@ export class LiveExecutor extends EventEmitter {
       };
     }
 
+    try {
+      if (await this.hasOpenLivePosition(signal.pair)) {
+        return {
+          status: 'EXECUTION_FAILED',
+          position: null,
+          reason: `Live position already open for ${signal.pair}; one live position per symbol is enforced for deterministic reconciliation`,
+        };
+      }
+    } catch (err) {
+      await this.circuitBreaker.trip({
+        reason: 'Unable to verify durable live position state before entry',
+        pair: signal.pair,
+        direction: signal.direction,
+        quantity: 0,
+        lastErrorMessage: this.errorMessage(err),
+      });
+      return {
+        status: 'EXECUTION_FAILED',
+        position: null,
+        reason: `${this.errorMessage(err)}. Circuit breaker activated.`,
+      };
+    }
+
     const risk = await this.risk.assessSignal(signal, balance);
     if (!risk.isAllowed) {
       log.warn({ reason: risk.reason }, 'Live: Trade rejected by risk manager');
       return { status: 'EXECUTION_FAILED', position: null, reason: risk.reason ?? 'Rejected by risk manager' };
     }
 
+    let reservationHeld = false;
+    if (this.risk.reservePositionSlot) {
+      try {
+        reservationHeld = await this.risk.reservePositionSlot();
+      } catch (err) {
+        return { status: 'EXECUTION_FAILED', position: null, reason: this.errorMessage(err) };
+      }
+      if (!reservationHeld) {
+        return {
+          status: 'EXECUTION_FAILED',
+          position: null,
+          reason: 'Max open-position capacity is already reserved by another concurrent signal',
+        };
+      }
+    }
+
     const orderSide: OrderSide = signal.direction === 'LONG' ? 'BUY' : 'SELL';
     const exitSide: OrderSide = signal.direction === 'LONG' ? 'SELL' : 'BUY';
     const positionId = uuidv4();
+    const entryClientOrderId = this.clientOrderId(signal.id, 'entry');
+    const stopClientOrderId = this.clientOrderId(signal.id, 'sl');
+    const takeProfitClientOrderId = this.clientOrderId(signal.id, 'tp');
 
     try {
       const normalized = await this.filterService.normalizeMarketOrder(signal.pair, risk.positionSize, signal.entry);
-
       await this.setLeverage(signal.pair, risk.leverage);
 
-      const order = await this.placeMarketOrder(signal.pair, orderSide, normalized.quantityText);
+      let order: BinanceApiResponse;
+      try {
+        order = await this.placeMarketOrder(signal.pair, orderSide, normalized.quantityText, entryClientOrderId);
+      } catch (err) {
+        if (err instanceof AmbiguousExecutionError) {
+          await this.circuitBreaker.trip({
+            reason: 'Entry order execution state is unknown',
+            pair: signal.pair,
+            direction: signal.direction,
+            quantity: normalized.quantity,
+            lastErrorMessage: err.message,
+          });
+          return {
+            status: 'EXECUTION_STATE_UNKNOWN',
+            position: null,
+            reason: `${err.message}. Circuit breaker activated; reconcile exchange state before reset.`,
+          };
+        }
+        throw err;
+      }
+
       const exchangeOrderId = this.stringField(order, 'orderId');
       let fill: ReconciledFill;
 
       try {
-        fill = await this.reconcileFilledOrder(signal.pair, order, normalized.quantity);
+        fill = await this.reconcileFilledOrder(signal.pair, order, normalized.quantity, entryClientOrderId);
       } catch (fillError) {
         log.error({
           err: fillError,
           pair: signal.pair,
           direction: signal.direction,
           exchangeOrderId,
-        }, 'CRITICAL: Live fill reconciliation failed after market order; attempting emergency close');
+        }, 'CRITICAL: Live fill reconciliation failed after known market order; attempting emergency close');
 
-        const emergency = await this.emergencyClose(signal.pair, exitSide, normalized.quantity, signal.entry);
+        const emergency = await this.emergencyClose(signal.pair, exitSide, normalized.quantity, signal.entry, signal.id);
         if (!emergency.success) {
           return this.handleEmergencyCloseFailed({
             reason: 'Fill reconciliation failed and emergency close failed',
@@ -161,7 +345,7 @@ export class LiveExecutor extends EventEmitter {
           });
         }
 
-        await this.cancelOpenOrders(signal.pair).catch((cancelError: unknown) => {
+        await this.cancelAllOpenOrders(signal.pair).catch((cancelError: unknown) => {
           log.error({ err: cancelError, pair: signal.pair }, 'Live: Failed to cancel orphan orders after fill reconciliation emergency close');
         });
         return {
@@ -174,9 +358,10 @@ export class LiveExecutor extends EventEmitter {
 
       const filledPrice = fill.avgPrice;
       const executedQuantity = fill.executedQty;
+      let protection: ProtectiveOrders;
 
       try {
-        await this.placeSLTPOrders(
+        protection = await this.placeSLTPOrders(
           signal.pair,
           signal.direction,
           exitSide,
@@ -184,6 +369,8 @@ export class LiveExecutor extends EventEmitter {
           filledPrice,
           signal.stopLoss,
           signal.takeProfit,
+          stopClientOrderId,
+          takeProfitClientOrderId,
         );
       } catch (protectionError) {
         log.error({
@@ -193,9 +380,9 @@ export class LiveExecutor extends EventEmitter {
           exchangeOrderId,
         }, 'CRITICAL: Live protective order placement failed; attempting emergency close');
 
-        const emergency = await this.emergencyClose(signal.pair, exitSide, executedQuantity, filledPrice);
+        const emergency = await this.emergencyClose(signal.pair, exitSide, executedQuantity, filledPrice, signal.id);
         if (emergency.success) {
-          await this.cancelOpenOrders(signal.pair).catch((cancelError: unknown) => {
+          await this.cancelAllOpenOrders(signal.pair).catch((cancelError: unknown) => {
             log.error({ err: cancelError, pair: signal.pair }, 'Live: Failed to cancel orphan orders after emergency close');
           });
           return {
@@ -240,21 +427,92 @@ export class LiveExecutor extends EventEmitter {
         fees: 0,
       };
 
-      await this.persistPosition(position);
-      await this.risk.onPositionOpened();
+      const metadata: LiveOrderMetadata = {
+        entryOrderId: fill.orderId ?? exchangeOrderId,
+        entryClientOrderId,
+        stopOrderId: this.stringField(protection.stop, 'orderId'),
+        stopClientOrderId: protection.stopClientOrderId,
+        takeProfitOrderId: this.stringField(protection.takeProfit, 'orderId'),
+        takeProfitClientOrderId: protection.takeProfitClientOrderId,
+      };
+
+      try {
+        await this.persistPosition(position, metadata);
+      } catch (persistError) {
+        await this.tripStateDegraded(position, metadata.entryOrderId, 'Protected live position could not be persisted', persistError);
+        try {
+          await this.risk.onPositionOpened();
+        } catch (riskError) {
+          log.error({ err: riskError, pair: position.pair }, 'Live risk state also failed after persistence failure');
+        }
+        try {
+          await this.frequency.recordTrade();
+        } catch (frequencyError) {
+          log.error({ err: frequencyError, pair: position.pair }, 'Live frequency state also failed after persistence failure');
+        }
+        this.emit('position_opened', position);
+        return {
+          status: 'EXECUTED_WITH_PROTECTION_STATE_DEGRADED',
+          position,
+          reason: 'Position is protected on exchange, but durable state failed. Circuit breaker activated; reconcile before reset.',
+          exchangeOrderId: metadata.entryOrderId,
+        };
+      }
+
+      try {
+        await this.risk.onPositionOpened();
+      } catch (riskError) {
+        await this.tripStateDegraded(position, metadata.entryOrderId, 'Protected live position risk state could not be persisted', riskError);
+        this.emit('position_opened', position);
+        return {
+          status: 'EXECUTED_WITH_PROTECTION_STATE_DEGRADED',
+          position,
+          reason: 'Position is protected and stored, but risk state failed. Circuit breaker activated; reconcile before reset.',
+          exchangeOrderId: metadata.entryOrderId,
+        };
+      }
+
+      try {
+        await this.frequency.recordTrade();
+      } catch (frequencyError) {
+        await this.tripStateDegraded(position, metadata.entryOrderId, 'Protected live position frequency state could not be persisted', frequencyError);
+        this.emit('position_opened', position);
+        return {
+          status: 'EXECUTED_WITH_PROTECTION_STATE_DEGRADED',
+          position,
+          reason: 'Position is protected and stored, but executed-trade frequency state failed. Circuit breaker activated; reconcile before reset.',
+          exchangeOrderId: metadata.entryOrderId,
+        };
+      }
 
       log.info({
         pair: signal.pair,
         direction: signal.direction,
         entry: filledPrice,
         qty: executedQuantity,
+        entryClientOrderId,
       }, 'Live: Position opened with SL/TP protection');
 
       this.emit('position_opened', position);
-      return { status: 'EXECUTED_WITH_PROTECTION', position, exchangeOrderId };
+      return { status: 'EXECUTED_WITH_PROTECTION', position, exchangeOrderId: metadata.entryOrderId };
     } catch (err) {
       log.error({ err, pair: signal.pair }, 'Live: Failed to execute signal');
       return { status: 'EXECUTION_FAILED', position: null, reason: this.errorMessage(err) };
+    } finally {
+      if (reservationHeld && this.risk.releasePositionSlot) {
+        try {
+          await this.risk.releasePositionSlot();
+        } catch (releaseError) {
+          log.error({ err: releaseError, pair: signal.pair }, 'Failed to release live risk reservation; tripping circuit breaker');
+          await this.circuitBreaker.trip({
+            reason: 'Live risk reservation release failed',
+            pair: signal.pair,
+            direction: signal.direction,
+            quantity: risk.positionSize,
+            lastErrorMessage: this.errorMessage(releaseError),
+          });
+        }
+      }
     }
   }
 
@@ -265,18 +523,23 @@ export class LiveExecutor extends EventEmitter {
     });
   }
 
-  async reconcileFilledOrder(pair: TradingPair, order: BinanceApiResponse, requestedQuantity: number): Promise<ReconciledFill> {
+  async reconcileFilledOrder(
+    pair: TradingPair,
+    order: BinanceApiResponse,
+    requestedQuantity: number,
+    clientOrderId?: string,
+  ): Promise<ReconciledFill> {
     const immediate = this.parseFill(order, requestedQuantity);
     if (immediate) return immediate;
 
     const orderId = this.stringField(order, 'orderId');
-    if (!orderId) {
-      throw new Error('Market order response missing fill data and orderId');
+    if (!orderId && !clientOrderId) {
+      throw new Error('Market order response missing fill data and order identifier');
     }
 
     const queried = await this.signedRequest('GET', '/fapi/v1/order', {
       symbol: pair,
-      orderId,
+      ...(orderId ? { orderId } : { origClientOrderId: clientOrderId! }),
     });
     const reconciled = this.parseFill(queried, requestedQuantity);
     if (!reconciled) {
@@ -286,14 +549,45 @@ export class LiveExecutor extends EventEmitter {
     return reconciled;
   }
 
-  private async placeMarketOrder(pair: TradingPair, side: OrderSide, quantity: string): Promise<BinanceApiResponse> {
-    return this.signedRequest('POST', '/fapi/v1/order', {
-      symbol: pair,
-      side,
-      type: 'MARKET',
-      quantity,
-      newOrderRespType: 'RESULT',
-    });
+  private async placeMarketOrder(
+    pair: TradingPair,
+    side: OrderSide,
+    quantity: string,
+    clientOrderId: string,
+  ): Promise<BinanceApiResponse> {
+    try {
+      return await this.signedRequest('POST', '/fapi/v1/order', {
+        symbol: pair,
+        side,
+        type: 'MARKET',
+        quantity,
+        newClientOrderId: clientOrderId,
+        newOrderRespType: 'RESULT',
+      });
+    } catch (postError) {
+      // A transport/5xx timeout can be ambiguous. Never resend blindly. Query by the
+      // deterministic client ID a few times to discover whether Binance accepted it.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt > 0) await this.sleep(250 * attempt);
+        try {
+          const recovered = await this.signedRequest('GET', '/fapi/v1/order', {
+            symbol: pair,
+            origClientOrderId: clientOrderId,
+          });
+          const status = this.stringField(recovered, 'status');
+          if (status) {
+            log.warn({ pair, clientOrderId, status }, 'Recovered ambiguous market order using client order ID');
+            return recovered;
+          }
+        } catch {
+          // Keep checking briefly; inability to query is itself not proof of non-execution.
+        }
+      }
+
+      throw new AmbiguousExecutionError(
+        `Entry request failed and order ${clientOrderId} could not be reconciled (${this.errorMessage(postError)})`,
+      );
+    }
   }
 
   private async placeSLTPOrders(
@@ -304,12 +598,14 @@ export class LiveExecutor extends EventEmitter {
     referencePrice: number,
     sl: number,
     tp: number,
-  ): Promise<void> {
+    stopClientOrderId: string,
+    takeProfitClientOrderId: string,
+  ): Promise<ProtectiveOrders> {
     const normalizedQuantity = await this.filterService.normalizeReduceOnlyQuantity(pair, qty, referencePrice);
     const slPrice = await this.filterService.normalizePrice(pair, sl, direction === 'LONG' ? 'ceil' : 'floor');
     const tpPrice = await this.filterService.normalizePrice(pair, tp, direction === 'LONG' ? 'floor' : 'ceil');
 
-    await this.signedRequest('POST', '/fapi/v1/order', {
+    const stop = await this.signedRequest('POST', '/fapi/v1/order', {
       symbol: pair,
       side,
       type: 'STOP_MARKET',
@@ -317,9 +613,10 @@ export class LiveExecutor extends EventEmitter {
       quantity: normalizedQuantity.quantityText,
       reduceOnly: 'true',
       workingType: 'MARK_PRICE',
+      newClientOrderId: stopClientOrderId,
     });
 
-    await this.signedRequest('POST', '/fapi/v1/order', {
+    const takeProfit = await this.signedRequest('POST', '/fapi/v1/order', {
       symbol: pair,
       side,
       type: 'TAKE_PROFIT_MARKET',
@@ -327,30 +624,94 @@ export class LiveExecutor extends EventEmitter {
       quantity: normalizedQuantity.quantityText,
       reduceOnly: 'true',
       workingType: 'MARK_PRICE',
+      newClientOrderId: takeProfitClientOrderId,
     });
+
+    return { stop, takeProfit, stopClientOrderId, takeProfitClientOrderId };
   }
 
-  async closePosition(pair: TradingPair, side: OrderSide, quantity: number): Promise<void> {
+  async closePosition(pair: TradingPair, side: OrderSide, quantity: number, positionId = 'manual'): Promise<ReconciledFill> {
     const referencePrice = await this.getReferencePrice(pair);
     const normalized = await this.filterService.normalizeReduceOnlyQuantity(pair, quantity, referencePrice);
-    await this.signedRequest('POST', '/fapi/v1/order', {
+    const clientOrderId = this.clientOrderId(positionId, 'close');
+    const order = await this.signedRequest('POST', '/fapi/v1/order', {
       symbol: pair,
       side,
       type: 'MARKET',
       quantity: normalized.quantityText,
       reduceOnly: 'true',
+      newClientOrderId: clientOrderId,
       newOrderRespType: 'RESULT',
     });
+    return this.reconcileFilledOrder(pair, order, normalized.quantity, clientOrderId);
   }
 
   async getAccountBalance(): Promise<number> {
+    const wallet = await this.getWalletSnapshot();
+    return wallet.balance;
+  }
+
+  async getWalletSnapshot(): Promise<LiveWalletSnapshot> {
     const result = await this.signedRequest('GET', '/fapi/v2/account', {});
     const account = result as BinanceAccountResponse;
     const usdtAsset = account.assets?.find((asset) => asset.asset === 'USDT');
-    return Number(usdtAsset?.availableBalance ?? '0');
+    const balance = this.firstFinitePositiveOrZero(account.totalWalletBalance, usdtAsset?.walletBalance, usdtAsset?.availableBalance);
+    const availableBalance = this.firstFinitePositiveOrZero(account.availableBalance, usdtAsset?.availableBalance);
+    const unrealizedPnl = this.finiteNumber(account.totalUnrealizedProfit);
+    const equity = this.finiteNumber(account.totalMarginBalance, balance + unrealizedPnl);
+    return { balance, equity, availableBalance, unrealizedPnl, mode: 'live' };
   }
 
-  private async emergencyClose(pair: TradingPair, side: OrderSide, quantity: number, referencePrice: number): Promise<{ success: boolean; errorMessage?: string }> {
+  async getExchangePosition(pair: TradingPair): Promise<BinancePositionRisk | null> {
+    const result = await this.signedRequest('GET', '/fapi/v3/positionRisk', { symbol: pair });
+    const rows = result as unknown as BinancePositionRisk[];
+    if (!Array.isArray(rows)) return null;
+    return rows.find((row) => row.symbol === pair && (row.positionSide === 'BOTH' || !row.positionSide))
+      ?? rows.find((row) => row.symbol === pair)
+      ?? null;
+  }
+
+  async getOrder(pair: TradingPair, orderId?: string, clientOrderId?: string): Promise<BinanceApiResponse> {
+    if (!orderId && !clientOrderId) throw new Error('Order identifier required');
+    return this.signedRequest('GET', '/fapi/v1/order', {
+      symbol: pair,
+      ...(orderId ? { orderId } : { origClientOrderId: clientOrderId! }),
+    });
+  }
+
+  async getUserTrades(pair: TradingPair, params: { orderId?: string; startTime?: number } = {}): Promise<BinanceUserTrade[]> {
+    const result = await this.signedRequest('GET', '/fapi/v1/userTrades', {
+      symbol: pair,
+      ...(params.orderId ? { orderId: params.orderId } : {}),
+      ...(params.startTime ? { startTime: params.startTime.toString() } : {}),
+      limit: '1000',
+    });
+    return Array.isArray(result) ? result as unknown as BinanceUserTrade[] : [];
+  }
+
+  async cancelAllOpenOrders(pair: TradingPair): Promise<void> {
+    await this.signedRequest('DELETE', '/fapi/v1/allOpenOrders', { symbol: pair });
+  }
+
+  async getReferencePrice(pair: TradingPair): Promise<number> {
+    const response = await axios.get<{ price: string }>(`${this.baseUrl}/fapi/v1/ticker/price`, {
+      params: { symbol: pair },
+      timeout: 5000,
+    });
+    const price = Number(response.data.price);
+    if (!Number.isFinite(price) || price <= 0) {
+      throw new Error(`Invalid ticker price for ${pair}`);
+    }
+    return price;
+  }
+
+  private async emergencyClose(
+    pair: TradingPair,
+    side: OrderSide,
+    quantity: number,
+    referencePrice: number,
+    signalId: string,
+  ): Promise<{ success: boolean; errorMessage?: string }> {
     try {
       const normalized = await this.filterService.normalizeReduceOnlyQuantity(pair, quantity, referencePrice);
       await this.signedRequest('POST', '/fapi/v1/order', {
@@ -359,6 +720,7 @@ export class LiveExecutor extends EventEmitter {
         type: 'MARKET',
         quantity: normalized.quantityText,
         reduceOnly: 'true',
+        newClientOrderId: this.clientOrderId(`${signalId}-${Date.now()}`, 'emg'),
         newOrderRespType: 'RESULT',
       });
       log.error({ pair, side, quantity: normalized.quantityText }, 'Live: Emergency reduce-only close succeeded');
@@ -406,20 +768,49 @@ export class LiveExecutor extends EventEmitter {
     };
   }
 
-  private async cancelOpenOrders(pair: TradingPair): Promise<void> {
-    await this.signedRequest('DELETE', '/fapi/v1/allOpenOrders', { symbol: pair });
+  private async tripStateDegraded(position: Position, exchangeOrderId: string | undefined, reason: string, error: unknown): Promise<void> {
+    const state = await this.circuitBreaker.trip({
+      reason,
+      pair: position.pair,
+      direction: position.direction,
+      quantity: position.quantity,
+      exchangeOrderId,
+      lastErrorMessage: this.errorMessage(error),
+    });
+    try {
+      await this.alertService.sendLiveStateDegraded({
+        reason,
+        pair: position.pair,
+        direction: position.direction,
+        quantity: position.quantity,
+        exchangeOrderId,
+        timestamp: state.timestamp,
+        lastErrorMessage: this.errorMessage(error),
+      });
+    } catch (alertError) {
+      log.error({ err: alertError, pair: position.pair, exchangeOrderId }, 'Live-state-degraded alert failed; breaker remains active');
+    }
   }
 
-  private async getReferencePrice(pair: TradingPair): Promise<number> {
-    const response = await axios.get<{ price: string }>(`${this.baseUrl}/fapi/v1/ticker/price`, {
-      params: { symbol: pair },
-      timeout: 5000,
-    });
-    const price = Number(response.data.price);
-    if (!Number.isFinite(price) || price <= 0) {
-      throw new Error(`Invalid ticker price for ${pair}`);
+  async syncServerTime(): Promise<void> {
+    const startedAt = Date.now();
+    try {
+      const response = await axios.get<{ serverTime: number }>(`${this.baseUrl}/fapi/v1/time`, { timeout: 5000 });
+      const endedAt = Date.now();
+      const midpoint = Math.floor((startedAt + endedAt) / 2);
+      if (!Number.isFinite(response.data.serverTime)) throw new Error('Invalid Binance server time');
+      this.serverTimeOffsetMs = response.data.serverTime - midpoint;
+      this.lastServerTimeSyncAt = endedAt;
+      log.debug({ offsetMs: this.serverTimeOffsetMs }, 'Binance server time synchronized');
+    } catch (err) {
+      throw new Error(`Binance server time synchronization failed: ${this.errorMessage(err)}`);
     }
-    return price;
+  }
+
+  private async ensureServerTimeFresh(): Promise<void> {
+    if (Date.now() - this.lastServerTimeSyncAt > 5 * 60 * 1000) {
+      await this.syncServerTime();
+    }
   }
 
   private async signedRequest(method: HttpMethod, endpoint: string, params: Record<string, string>): Promise<BinanceApiResponse> {
@@ -427,8 +818,9 @@ export class LiveExecutor extends EventEmitter {
       return this.signedRequestOverride(method, endpoint, params);
     }
 
-    const timestamp = Date.now().toString();
-    const allParams = { ...params, timestamp };
+    await this.ensureServerTimeFresh();
+    const timestamp = (Date.now() + this.serverTimeOffsetMs).toString();
+    const allParams = { ...params, recvWindow: '5000', timestamp };
     const queryString = new URLSearchParams(allParams).toString();
     const signature = crypto
       .createHmac('sha256', config.binance.apiSecret)
@@ -438,35 +830,58 @@ export class LiveExecutor extends EventEmitter {
     const url = `${this.baseUrl}${endpoint}?${queryString}&signature=${signature}`;
     const headers = { 'X-MBX-APIKEY': config.binance.apiKey };
 
-    if (method === 'GET') {
-      const res = await axios.get<BinanceApiResponse>(url, { headers, timeout: 10000 });
-      return res.data;
-    }
+    try {
+      if (method === 'GET') {
+        const res = await axios.get<BinanceApiResponse>(url, { headers, timeout: 10000 });
+        return res.data;
+      }
 
-    if (method === 'DELETE') {
-      const res = await axios.delete<BinanceApiResponse>(url, { headers, timeout: 10000 });
-      return res.data;
-    }
+      if (method === 'DELETE') {
+        const res = await axios.delete<BinanceApiResponse>(url, { headers, timeout: 10000 });
+        return res.data;
+      }
 
-    const res = await axios.post<BinanceApiResponse>(url, null, { headers, timeout: 10000 });
-    return res.data;
+      const res = await axios.post<BinanceApiResponse>(url, null, { headers, timeout: 10000 });
+      return res.data;
+    } catch (err) {
+      // Re-throw a sanitized error so Axios config (API key/signature URL) is not
+      // serialized by upstream loggers.
+      throw new Error(this.safeBinanceError(endpoint, err));
+    }
   }
 
-  private async persistPosition(pos: Position): Promise<void> {
+  private async persistPosition(pos: Position, metadata: LiveOrderMetadata): Promise<void> {
     if (this.persistPositionOverride) {
-      await this.persistPositionOverride(pos);
+      await this.persistPositionOverride(pos, metadata);
       return;
     }
 
     await db.query(
       `INSERT INTO positions (id,pair,direction,entry_price,current_price,quantity,leverage,
        margin,unrealized_pnl,realized_pnl,stop_loss,take_profit,liquidation_price,
-       roe,status,opened_at,mode,signal_id,fees)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+       roe,status,opened_at,mode,signal_id,fees,exchange_entry_order_id,entry_client_order_id,
+       sl_order_id,sl_client_order_id,tp_order_id,tp_client_order_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)`,
       [pos.id, pos.pair, pos.direction, pos.entryPrice, pos.currentPrice, pos.quantity,
        pos.leverage, pos.margin, 0, 0, pos.stopLoss, pos.takeProfit, pos.liquidationPrice,
-       0, 'OPEN', pos.openedAt, 'live', pos.signalId, 0],
-    ).catch((err: unknown) => log.warn({ err }, 'Failed to persist live position'));
+       0, 'OPEN', pos.openedAt, 'live', pos.signalId, 0,
+       metadata.entryOrderId ?? null, metadata.entryClientOrderId,
+       metadata.stopOrderId ?? null, metadata.stopClientOrderId,
+       metadata.takeProfitOrderId ?? null, metadata.takeProfitClientOrderId],
+    );
+  }
+
+  private async hasOpenLivePosition(pair: TradingPair): Promise<boolean> {
+    try {
+      const rows = await db.query<{ count: string }>(
+        `SELECT COUNT(*) AS count FROM positions WHERE mode='live' AND status='OPEN' AND pair=$1`,
+        [pair],
+      );
+      return parseInt(rows[0]?.count ?? '0', 10) > 0;
+    } catch (err) {
+      if (config.app.nodeEnv === 'test') return false;
+      throw new Error(`Unable to verify existing live positions: ${this.errorMessage(err)}`);
+    }
   }
 
   private parseFill(order: BinanceApiResponse, requestedQuantity: number): ReconciledFill | null {
@@ -494,6 +909,21 @@ export class LiveExecutor extends EventEmitter {
     };
   }
 
+  private clientOrderId(seed: string, suffix: string): string {
+    const sanitized = seed.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 18) || crypto.randomBytes(6).toString('hex');
+    return `ait_${sanitized}_${suffix}`.slice(0, 36);
+  }
+
+  private safeBinanceError(endpoint: string, error: unknown): string {
+    if (axios.isAxiosError(error)) {
+      const data = error.response?.data as { code?: unknown; msg?: unknown } | undefined;
+      const code = data?.code !== undefined ? String(data.code) : undefined;
+      const message = typeof data?.msg === 'string' ? data.msg : error.code ?? error.message;
+      return `Binance ${endpoint} request failed${code ? ` (${code})` : ''}: ${message}`;
+    }
+    return `Binance ${endpoint} request failed: ${this.errorMessage(error)}`;
+  }
+
   private numberField(value: BinanceApiResponse, key: string): number {
     const raw = value[key];
     if (typeof raw === 'number') return raw;
@@ -508,8 +938,25 @@ export class LiveExecutor extends EventEmitter {
     return undefined;
   }
 
+  private finiteNumber(value: unknown, fallback = 0): number {
+    const parsed = typeof value === 'number' ? value : Number(value);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  }
+
+  private firstFinitePositiveOrZero(...values: unknown[]): number {
+    for (const value of values) {
+      const parsed = this.finiteNumber(value, NaN);
+      if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+    }
+    return 0;
+  }
+
   private errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : 'Unknown execution error';
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 }
 

@@ -10,7 +10,7 @@ import { useTrading } from '../hooks/useTrading';
 import { apiClient } from '../lib/apiClient';
 import { format } from 'date-fns';
 
-const PAIRS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'];
+const PAIRS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XAUUSDT'];
 
 const fmt = (n: number, d = 2) => (n ?? 0).toFixed(d);
 const clx = (...a: (string | false | undefined)[]) => a.filter(Boolean).join(' ');
@@ -226,19 +226,25 @@ function NoTradeLog({ noTrades }: { noTrades: any[] }) {
   const catColor: Record<string, string> = {
     regime: '#9c88ff', quality: '#ffd32a', session: '#3d8ef8',
     frequency: '#ff6b35', cooldown: '#ff4757', consensus: '#ff0055',
-    patience: '#00d4a0', risk: '#8899aa',
+    patience: '#00d4a0', risk: '#8899aa', confidence: '#ffd32a',
+    mtf: '#3d8ef8', rr: '#ff6b35', execution: '#ff4757',
   };
   return (
     <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
       {noTrades.map((n: any, i: number) => (
         <div key={i} className="flex items-start gap-2 text-xs border-b border-dark-600 pb-2">
           <Ban size={12} className="mt-0.5 flex-shrink-0" style={{ color: catColor[n.decision?.category] ?? '#8899aa' }} />
-          <div>
-            <span className="font-mono font-bold">{n.pair}</span>
-            <span className="text-gray-400 ml-2">{n.decision?.primaryReason?.slice(0, 80)}</span>
-            <div className="flex gap-1 mt-0.5">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="font-mono font-bold">{n.pair}</span>
               <StatusBadge label={n.decision?.category?.toUpperCase() ?? 'SKIP'} color={catColor[n.decision?.category] ?? '#8899aa'} />
+              {n.strategyMode && <span className="text-[10px] font-mono text-gray-500">{String(n.strategyMode).toUpperCase()}</span>}
+              {n.timestamp && <span className="text-[10px] font-mono text-gray-500">{format(new Date(n.timestamp), 'dd MMM HH:mm:ss')}</span>}
             </div>
+            <div className="text-gray-400 mt-1 break-words">{n.decision?.primaryReason}</div>
+            {n.metadata?.stage && (
+              <div className="text-[10px] text-gray-500 font-mono mt-0.5">stage: {String(n.metadata.stage)}</div>
+            )}
           </div>
         </div>
       ))}
@@ -316,9 +322,16 @@ function SignalCard({ signal }: { signal: any }) {
           </div>
         </div>
       )}
-      {signal.aiValidation?.journal && (
+      {signal.aiValidation && (
         <div className="mt-2 pt-2 border-t border-dark-600">
-          <p className="text-xs text-gray-300 italic leading-relaxed">{signal.aiValidation.journal.slice(0, 160)}...</p>
+          <div className="flex flex-wrap gap-2 mb-1 text-[11px] font-mono">
+            <span className="text-gray-400">AI <span className="text-white">{signal.aiValidation.confidence}/{signal.aiValidation.threshold ?? '—'}</span></span>
+            <span className="text-gray-400">Codex <span style={{ color: signal.aiValidation.codexScore != null ? '#00d4a0' : '#ffd32a' }}>{signal.aiValidation.codexScore ?? 'fallback'}</span></span>
+            <span className="text-gray-400">Gemini <span style={{ color: signal.aiValidation.geminiScore != null ? '#00d4a0' : '#ffd32a' }}>{signal.aiValidation.geminiScore ?? 'fallback'}</span></span>
+          </div>
+          {signal.aiValidation.journal && (
+            <p className="text-xs text-gray-300 italic leading-relaxed">{signal.aiValidation.journal.slice(0, 160)}...</p>
+          )}
         </div>
       )}
     </div>
@@ -574,7 +587,7 @@ export default function Dashboard() {
                 </div>
               )}
               <div>
-                <h3 className="text-sm font-semibold mb-3 flex items-center gap-2 text-gray-400"><Ban size={14} /> Skipped / No-Trade Log</h3>
+                <h3 className="text-sm font-semibold mb-3 flex items-center gap-2 text-gray-400"><Ban size={14} /> Rejected / Invalid Signals — Web Only</h3>
                 <NoTradeLog noTrades={trading.noTrades} />
               </div>
             </div>
@@ -667,7 +680,7 @@ export default function Dashboard() {
                 </div>
               </div>
               <div>
-                <h3 className="text-sm font-semibold mb-3">Skipped Trade Log</h3>
+                <h3 className="text-sm font-semibold mb-3">Rejected / Invalid Signals — Web Only</h3>
                 <NoTradeLog noTrades={trading.noTrades} />
               </div>
               <div className="card">
@@ -824,11 +837,11 @@ export default function Dashboard() {
                 <div className="card text-xs text-gray-400 space-y-2">
                   <p className="font-semibold text-white text-sm">How v2 Replay works</p>
                   <p>• Historical candles are fetched from Binance REST API</p>
-                  <p>• Each candle runs through the <span className="text-white">full v2 pipeline</span>: regime → quality → session → MTF → patience → consensus</p>
-                  <p>• Signals must clear <span className="text-accent-green">ALL discipline filters</span> to generate a trade</p>
-                  <p>• SL/TP hits are simulated candle-by-candle</p>
-                  <p>• Metrics include trade quality scoring and regime analysis</p>
-                  <p className="text-accent-yellow">Note: Replay uses the same disciplined engine as live — expect fewer but higher quality trades.</p>
+                  <p>• Replay currently evaluates the deterministic <span className="text-white">confluence signal engine</span>, not the full live AI/consensus pipeline</p>
+                  <p>• Signals are generated after candle close and entered at the <span className="text-white">next candle open</span></p>
+                  <p>• Adverse slippage and entry/exit fees use the dry-run execution assumptions</p>
+                  <p>• If SL and TP are both touched inside one OHLC candle, replay conservatively records the SL first</p>
+                  <p className="text-accent-yellow">Research note: replay results are not a guarantee of live performance and should not be presented as full-pipeline backtests.</p>
                 </div>
               </div>
             </div>

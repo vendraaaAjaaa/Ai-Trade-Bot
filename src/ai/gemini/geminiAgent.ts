@@ -1,34 +1,31 @@
 import { runCLI, parseCLIResponse } from '../shared/cliRunner';
 import { createLogger } from '../../utils/logger';
-import type { TradingSignal, AgentResult } from '../../utils/types';
+import { getTradingPairProfile, type TradingSignal, type AgentResult } from '../../utils/types';
+import { config } from '../../config';
 
 const log = createLogger('gemini-cli');
 
 // =============================================
 // GEMINI CLI AGENT
 // =============================================
-// Invokes the Google Gemini CLI as a subprocess via stdin pipe.
+// Invokes Google Gemini CLI using documented non-interactive `gemini -p` mode.
 //
 // FREE TIER — no billing, no API key needed:
 //   gemini auth login         (one-time browser OAuth with Google account)
 //   Free quota: 60 requests/min on gemini-2.0-flash
 //
-// Supported invocation styles (tried in order):
-//   1. gemini                 (global install, reads stdin)
-//   2. npx @google/gemini-cli (npx fallback)
+// Invocation:
+//   gemini -p <prompt>       (non-interactive automation mode)
 //
 // Specialisation: smart money flow, market structure, order blocks, FVGs.
 // =============================================
 
-/** Gemini invocation candidates — stdin pipe is the most portable. */
-const GEMINI_CANDIDATES = [
-  // Standard global install — reads full prompt from stdin when no -p flag
-  { cmd: 'gemini', args: [] },
-  // Some versions need explicit model
-  { cmd: 'gemini', args: ['--model', 'gemini-2.0-flash'] },
-  // npx fallback
-  { cmd: 'npx', args: ['--yes', '@google/gemini-cli'] },
-];
+/** Build a non-interactive Gemini invocation. Google documents `gemini -p <prompt>`. */
+function geminiCandidates() {
+  return [
+    { cmd: config.ai.geminiPath, args: ['-p'], promptMode: 'arg' as const },
+  ];
+}
 
 export class GeminiTradingAgent {
   readonly name = 'GeminiCLIAgent';
@@ -39,7 +36,7 @@ export class GeminiTradingAgent {
     const prompt = buildGeminiPrompt(signal);
 
     const { output, usedCommand, fromFallback } = await runCLI(
-      GEMINI_CANDIDATES,
+      geminiCandidates(),
       prompt,
       deterministicFallback,
       { timeoutMs: 40_000 },
@@ -56,7 +53,7 @@ export class GeminiTradingAgent {
       `Gemini smart money analysis for ${signal.pair} ${signal.direction}.`,
     );
 
-    const flags = parsed.risks;
+    const flags = parsed.risks.map((risk) => `RISK: ${risk}`);
     if (fromFallback) flags.push('INFO: Gemini CLI unavailable — deterministic analysis used');
 
     return {
@@ -64,6 +61,8 @@ export class GeminiTradingAgent {
       analysis: parsed.journal,
       score: parsed.score,
       flags,
+      available: !fromFallback,
+      isFallback: fromFallback,
     };
   }
 }
@@ -75,11 +74,13 @@ function buildGeminiPrompt(s: TradingSignal): string {
   const p = s.patternAnalysis;
   const v = s.volumeAnalysis;
   const i = s.indicators;
+  const profile = getTradingPairProfile(s.pair);
 
-  return `You are a smart money and market structure analyst for crypto futures.
+  return `You are a smart money and market structure analyst for Binance USDⓈ-M perpetual futures, including crypto and TradFi contracts.
 Evaluate the setup and reply ONLY in the exact format below — nothing else.
 
 SIGNAL
+Asset: ${profile.displayName} | Asset class: ${profile.assetClass}
 ${s.pair} ${s.direction} | Entry: ${s.entry.toFixed(4)} | RR: ${s.riskReward.toFixed(2)}:1
 SL: ${s.stopLoss.toFixed(4)} | TP: ${s.takeProfit.toFixed(4)} | Confidence: ${s.confidence}%
 

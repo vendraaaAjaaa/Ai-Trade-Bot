@@ -54,6 +54,23 @@ export class SignalEngine extends EventEmitter {
   async onCandleClose(pair: TradingPair, timeframe: Timeframe, newCandle: Candle): Promise<void> {
     const key = `${pair}:${timeframe}`;
     const buffer = this.candleBuffers.get(key) ?? [];
+    const last = buffer[buffer.length - 1];
+
+    // WebSocket and REST polling can observe the same closed candle. Never append it
+    // twice: duplicate candles distort indicators even when the later signal throttle
+    // prevents a duplicate order. Replace the final copy with the latest payload and
+    // skip a second evaluation. Older out-of-order closes are ignored.
+    if (last && newCandle.openTime === last.openTime) {
+      buffer[buffer.length - 1] = newCandle;
+      this.candleBuffers.set(key, buffer);
+      log.debug({ pair, timeframe, openTime: newCandle.openTime }, 'Duplicate closed candle reconciled without re-evaluation');
+      return;
+    }
+    if (last && newCandle.openTime < last.openTime) {
+      log.warn({ pair, timeframe, openTime: newCandle.openTime, lastOpenTime: last.openTime }, 'Out-of-order closed candle ignored');
+      return;
+    }
+
     buffer.push(newCandle);
     if (buffer.length > 500) buffer.splice(0, buffer.length - 500);
     this.candleBuffers.set(key, buffer);
@@ -95,14 +112,17 @@ export class SignalEngine extends EventEmitter {
         log.info({ pair, reason: freqCheck.reason }, 'Trade skipped: frequency limit');
         generateEntryReport(pair, mode, checks, { approved: false });
         await recordRejection('frequency');
-        this.emitNoTrade(pair, 'frequency', freqCheck.reason);
+        await this.recordNoTrade(pair, 'frequency', freqCheck.reason);
         return null;
       }
 
       // ─────────────────────────────────────────────────────────
       // Step 2: Get candles
       // ─────────────────────────────────────────────────────────
-      const candleData = candles ?? await marketDataService.fetchCandles(pair, timeframe, 300);
+      const rawCandleData = candles ?? await marketDataService.fetchCandles(pair, timeframe, 300);
+      // Never evaluate against an in-progress REST/cache candle. The WebSocket path
+      // already calls this with closed candles; this protects manual/API evaluation.
+      const candleData = rawCandleData.filter((candle) => candle.closeTime <= Date.now());
       if (candleData.length < 210) return null;
 
       // ─────────────────────────────────────────────────────────
@@ -133,7 +153,7 @@ export class SignalEngine extends EventEmitter {
         log.info({ pair, regime: regime.regime }, 'Trade skipped: regime blocks trading');
         generateEntryReport(pair, mode, checks, { approved: false });
         await recordRejection('regime');
-        this.emitNoTrade(pair, 'regime', regime.description);
+        await this.recordNoTrade(pair, 'regime', regime.description);
         return null;
       }
 
@@ -147,7 +167,7 @@ export class SignalEngine extends EventEmitter {
         log.info({ pair, session: session.name }, 'Trade skipped: session blocks trading');
         generateEntryReport(pair, mode, checks, { approved: false });
         await recordRejection('session');
-        this.emitNoTrade(pair, 'session', session.description);
+        await this.recordNoTrade(pair, 'session', session.description);
         return null;
       }
 
@@ -158,7 +178,7 @@ export class SignalEngine extends EventEmitter {
         log.info({ pair, regime: regime.regime, mode }, 'Trade skipped: regime not in mode allowlist');
         generateEntryReport(pair, mode, checks, { approved: false });
         await recordRejection('regime');
-        this.emitNoTrade(pair, 'regime', reason);
+        await this.recordNoTrade(pair, 'regime', reason);
         return null;
       }
       checks.push({ name: 'RegimeMode', result: 'PASS' });
@@ -169,7 +189,7 @@ export class SignalEngine extends EventEmitter {
         checks.push({ name: 'SessionMode', result: 'FAIL', detail: reason });
         generateEntryReport(pair, mode, checks, { approved: false });
         await recordRejection('session');
-        this.emitNoTrade(pair, 'session', reason);
+        await this.recordNoTrade(pair, 'session', reason);
         return null;
       }
       checks.push({ name: 'SessionMode', result: 'PASS' });
@@ -190,7 +210,7 @@ export class SignalEngine extends EventEmitter {
         log.info({ pair, quality: quality.total }, 'Trade skipped: quality gate');
         generateEntryReport(pair, mode, checks, { approved: false });
         await recordRejection('quality');
-        this.emitNoTrade(pair, 'quality', reason);
+        await this.recordNoTrade(pair, 'quality', reason);
         return null;
       }
 
@@ -216,7 +236,7 @@ export class SignalEngine extends EventEmitter {
         log.info({ pair, confidence: signal.confidence }, 'Trade skipped: low confidence');
         generateEntryReport(pair, mode, checks, { approved: false, direction: signal.direction, confidence: signal.confidence });
         await recordRejection('confidence');
-        this.emitNoTrade(pair, 'quality', reason);
+        await this.recordNoTrade(pair, 'confidence', reason, { direction: signal.direction, confidence: signal.confidence });
         return null;
       }
 
@@ -244,7 +264,7 @@ export class SignalEngine extends EventEmitter {
         log.info({ pair, reason: patience.reason, quality: patience.quality }, 'Trade skipped: patience engine');
         generateEntryReport(pair, mode, checks, { approved: false, direction: signal.direction, confidence: signal.confidence });
         await recordRejection('patience');
-        this.emitNoTrade(pair, 'patience', patience.reason);
+        await this.recordNoTrade(pair, 'patience', patience.reason, { direction: signal.direction, confidence: signal.confidence, quality: quality.total, mtfAlignment: mtf.alignmentScore });
         return null;
       }
 
@@ -253,6 +273,46 @@ export class SignalEngine extends EventEmitter {
       // ─────────────────────────────────────────────────────────
       const aiValidation = await reasoningEngine.validateSignal(signal);
       signal.aiValidation = aiValidation;
+      checks.push({
+        name: 'AIValidation',
+        result: aiValidation.isValid ? 'PASS' : 'FAIL',
+        value: aiValidation.confidence,
+        threshold: aiValidation.threshold,
+        detail: aiValidation.isValid
+          ? `Real CLI: ${aiValidation.realCliAgents.join(', ') || 'none (deterministic only)'}`
+          : `AI score ${aiValidation.confidence}/100 below/blocked at threshold ${aiValidation.threshold}; real CLI: ${aiValidation.realCliAgents.join(', ') || 'none'}`,
+      });
+      if (!aiValidation.isValid) {
+        const reason = aiValidation.realCliAgents.length === 0 && config.trading.mode === 'live'
+          ? 'AI validation rejected: no real Codex/Gemini CLI validator available in live mode'
+          : `AI validation rejected: ${aiValidation.confidence}/100 (minimum ${aiValidation.threshold})`;
+        log.info({
+          pair,
+          aiScore: aiValidation.confidence,
+          threshold: aiValidation.threshold,
+          realCliAgents: aiValidation.realCliAgents,
+          risks: aiValidation.risks,
+        }, 'Trade skipped: AI validation gate');
+        generateEntryReport(pair, mode, checks, {
+          approved: false,
+          direction: signal.direction,
+          confidence: signal.confidence,
+        });
+        await recordRejection('ai');
+        await this.recordNoTrade(pair, 'ai', reason, {
+          direction: signal.direction,
+          confidence: signal.confidence,
+          aiScore: aiValidation.confidence,
+          aiThreshold: aiValidation.threshold,
+          deterministicScore: aiValidation.deterministicScore,
+          codexScore: aiValidation.codexScore,
+          geminiScore: aiValidation.geminiScore,
+          realCliAgents: aiValidation.realCliAgents,
+          fallbackAgents: aiValidation.fallbackAgents,
+          risks: aiValidation.risks,
+        });
+        return null;
+      }
 
       // ─────────────────────────────────────────────────────────
       // Step 13: Consensus voting
@@ -269,7 +329,7 @@ export class SignalEngine extends EventEmitter {
         log.info({ pair, decision: consensus.finalDecision, score: consensus.consensusScore }, 'Trade skipped: consensus vote');
         generateEntryReport(pair, mode, checks, { approved: false, direction: signal.direction, confidence: signal.confidence, consensusScore: consensus.consensusScore });
         await recordRejection('consensus');
-        this.emitNoTrade(pair, 'consensus', `Consensus: ${consensus.finalDecision} (${consensus.consensusScore}/100)`);
+        await this.recordNoTrade(pair, 'consensus', `Consensus: ${consensus.finalDecision} (${consensus.consensusScore}/100)`, { direction: signal.direction, confidence: signal.confidence, consensusScore: consensus.consensusScore });
         return null;
       }
 
@@ -282,7 +342,7 @@ export class SignalEngine extends EventEmitter {
         checks.push({ name: 'ConsensusScore', result: 'FAIL', value: consensus.consensusScore, threshold: modeConfig.minConsensusScore, detail: reason });
         generateEntryReport(pair, mode, checks, { approved: false, direction: signal.direction, confidence: signal.confidence, consensusScore: consensus.consensusScore });
         await recordRejection('consensus');
-        this.emitNoTrade(pair, 'consensus', reason);
+        await this.recordNoTrade(pair, 'consensus', reason, { direction: signal.direction, confidence: signal.confidence, consensusScore: consensus.consensusScore });
         return null;
       }
       checks.push({ name: 'ConsensusScore', result: 'PASS', value: consensus.consensusScore, threshold: modeConfig.minConsensusScore });
@@ -302,7 +362,7 @@ export class SignalEngine extends EventEmitter {
         const reason = `RR ${signal.riskReward.toFixed(2)}:1 below ${modeConfig.minRR}:1 for ${mode} mode`;
         generateEntryReport(pair, mode, checks, { approved: false, direction: signal.direction, confidence: signal.confidence, consensusScore: consensus.consensusScore });
         await recordRejection('rr');
-        this.emitNoTrade(pair, 'risk', reason);
+        await this.recordNoTrade(pair, 'rr', reason, { direction: signal.direction, confidence: signal.confidence, consensusScore: consensus.consensusScore, riskReward: signal.riskReward });
         return null;
       }
 
@@ -382,7 +442,12 @@ export class SignalEngine extends EventEmitter {
     }
   }
 
-  private emitNoTrade(pair: TradingPair, category: NoTradeDecision['category'], reason: string): void {
+  async recordNoTrade(
+    pair: TradingPair,
+    category: NoTradeDecision['category'],
+    reason: string,
+    metadata: Record<string, unknown> = {},
+  ): Promise<void> {
     const decision: NoTradeDecision = {
       shouldSkip: true,
       reasons: [reason],
@@ -390,7 +455,21 @@ export class SignalEngine extends EventEmitter {
       category,
       resumeCondition: `Resolve: ${reason}`,
     };
-    this.emit('no_trade', { pair, decision });
+    const timestamp = Date.now();
+
+    // Rejected signals are operational evidence, not Telegram notifications.
+    // Persist them so a dashboard refresh/restart does not erase the history.
+    try {
+      await db.query(
+        `INSERT INTO signal_rejections (pair, category, reason, strategy_mode, metadata)
+         VALUES ($1,$2,$3,$4,$5)`,
+        [pair, category, reason, strategyManager.getMode(), JSON.stringify(metadata)],
+      );
+    } catch (err) {
+      log.warn({ err, pair, category }, 'Failed to persist no-trade decision (non-critical)');
+    }
+
+    this.emit('no_trade', { pair, decision, metadata, timestamp });
   }
 
   async getLatestSignal(pair: TradingPair): Promise<EnrichedSignal | null> {
@@ -406,14 +485,34 @@ export class SignalEngine extends EventEmitter {
     return signals;
   }
 
+  async markSignalExecutable(signal: EnrichedSignal): Promise<void> {
+    const remainingSeconds = Math.ceil((signal.expiresAt - Date.now()) / 1000);
+    const ttlSeconds = Math.max(60, Math.min(3600, remainingSeconds));
+    await redis.setJson(CacheKeys.executableSignal(signal.pair), signal, ttlSeconds);
+  }
+
+  async getLatestExecutableSignal(pair: TradingPair): Promise<EnrichedSignal | null> {
+    return redis.getJson<EnrichedSignal>(CacheKeys.executableSignal(pair));
+  }
+
+  async getAllLatestExecutableSignals(): Promise<EnrichedSignal[]> {
+    const signals: EnrichedSignal[] = [];
+    for (const pair of config.trading.pairs as TradingPair[]) {
+      const signal = await this.getLatestExecutableSignal(pair);
+      if (signal) signals.push(signal);
+    }
+    return signals;
+  }
+
   async initializeBuffers(): Promise<void> {
     log.info('Initializing candle buffers...');
     await strategyManager.initialize();
     for (const pair of config.trading.pairs as TradingPair[]) {
       for (const tf of [config.trading.defaultTimeframe, config.trading.secondaryTimeframe] as Timeframe[]) {
         const candles = await marketDataService.fetchCandles(pair, tf, 300);
-        this.candleBuffers.set(`${pair}:${tf}`, candles);
-        log.info({ pair, tf, count: candles.length }, 'Buffer initialized');
+        const closedCandles = candles.filter((candle) => candle.closeTime <= Date.now());
+        this.candleBuffers.set(`${pair}:${tf}`, closedCandles);
+        log.info({ pair, tf, count: closedCandles.length }, 'Buffer initialized with closed candles only');
       }
     }
   }
@@ -423,22 +522,30 @@ export class SignalEngine extends EventEmitter {
   }
 
   private async persistSignal(signal: EnrichedSignal): Promise<void> {
-    await db.query(
-      `INSERT INTO signals (id,pair,direction,confidence,buy_score,sell_score,strength,
-       entry,stop_loss,take_profit,risk_reward,reasons,indicators,volume_analysis,
-       pattern_analysis,ai_validation,timeframe,expires_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
-       ON CONFLICT (id) DO NOTHING`,
-      [
-        signal.id, signal.pair, signal.direction, signal.confidence,
-        signal.buyScore, signal.sellScore, signal.strength, signal.entry,
-        signal.stopLoss, signal.takeProfit, signal.riskReward,
-        JSON.stringify(signal.reasons), JSON.stringify(signal.indicators),
-        JSON.stringify(signal.volumeAnalysis), JSON.stringify(signal.patternAnalysis),
-        signal.aiValidation ? JSON.stringify(signal.aiValidation) : null,
-        signal.timeframe, signal.expiresAt,
-      ],
-    ).catch((err) => log.warn({ err }, 'Failed to persist signal'));
+    try {
+      await db.query(
+        `INSERT INTO signals (id,pair,direction,confidence,buy_score,sell_score,strength,
+         entry,stop_loss,take_profit,risk_reward,reasons,indicators,volume_analysis,
+         pattern_analysis,ai_validation,timeframe,expires_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+         ON CONFLICT (id) DO NOTHING`,
+        [
+          signal.id, signal.pair, signal.direction, signal.confidence,
+          signal.buyScore, signal.sellScore, signal.strength, signal.entry,
+          signal.stopLoss, signal.takeProfit, signal.riskReward,
+          JSON.stringify(signal.reasons), JSON.stringify(signal.indicators),
+          JSON.stringify(signal.volumeAnalysis), JSON.stringify(signal.patternAnalysis),
+          signal.aiValidation ? JSON.stringify(signal.aiValidation) : null,
+          signal.timeframe, signal.expiresAt,
+        ],
+      );
+    } catch (err) {
+      if (config.trading.mode === 'live') {
+        log.error({ err, signalId: signal.id, pair: signal.pair }, 'Failed to persist LIVE signal; refusing to emit executable signal');
+        throw err;
+      }
+      log.warn({ err, signalId: signal.id, pair: signal.pair }, 'Failed to persist signal outside live mode');
+    }
   }
 }
 

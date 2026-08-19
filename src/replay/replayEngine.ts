@@ -1,13 +1,9 @@
 import { EventEmitter } from 'events';
-import { v4 as uuidv4 } from 'uuid';
 import { createLogger } from '../utils/logger';
 import { marketDataService } from '../market/marketDataService';
 import { confluenceEngine } from '../confluence/confluenceEngine';
-import { performanceAnalytics } from '../analytics/performanceAnalytics';
-import type { TradingPair, Timeframe, Candle, TradingSignal, ReplayConfig } from '../utils/types';
-import { computeIndicators } from '../indicators/indicators';
-import { analyzeVolume } from '../volume/volumeAnalysis';
-import { analyzePatterns } from '../patterns/patternAnalysis';
+import type { TradingPair, ReplayConfig, TradingSignal } from '../utils/types';
+import { config } from '../config';
 
 const log = createLogger('replay');
 
@@ -71,7 +67,10 @@ export class ReplayEngine extends EventEmitter {
 
       const trades: ReplayTrade[] = [];
       let openTrade: ReplayTrade | null = null;
+      let pendingSignal: TradingSignal | null = null;
       const minCandlesForSignal = 210;
+      const feeRate = config.dryRun.feeRate;
+      const slippage = config.dryRun.slippage;
 
       for (let i = minCandlesForSignal; i < allCandles.length; i++) {
         if (this.shouldStop) break;
@@ -87,24 +86,54 @@ export class ReplayEngine extends EventEmitter {
           await new Promise((r) => setTimeout(r, Math.max(1, 50 / cfg.speedMultiplier)));
         }
 
-        // Check if open trade should close
+        // Signals are decided only after candle i closes. They are entered on the
+        // next candle open to avoid same-candle look-ahead. Slippage is adverse.
+        if (!openTrade && pendingSignal) {
+          const isLong = pendingSignal.direction === 'LONG';
+          const entry = isLong
+            ? current.open * (1 + slippage)
+            : current.open * (1 - slippage);
+
+          const levelsAreValid = isLong
+            ? pendingSignal.stopLoss < entry && pendingSignal.takeProfit > entry
+            : pendingSignal.stopLoss > entry && pendingSignal.takeProfit < entry;
+
+          if (levelsAreValid && Number.isFinite(entry) && entry > 0) {
+            openTrade = {
+              signalId: pendingSignal.id,
+              pair: cfg.pair,
+              direction: pendingSignal.direction,
+              entry,
+              stopLoss: pendingSignal.stopLoss,
+              takeProfit: pendingSignal.takeProfit,
+              exitPrice: 0,
+              pnl: 0,
+              rr: pendingSignal.riskReward,
+              openIdx: i,
+              closeIdx: 0,
+              reason: '',
+            };
+          } else {
+            log.debug({ pair: cfg.pair, signalId: pendingSignal.id, entry }, 'Replay skipped signal after next-open gap invalidated SL/TP geometry');
+          }
+          pendingSignal = null;
+        }
+
+        // Check if open trade should close. If both SL and TP are touched in one
+        // candle, SL wins intentionally as the conservative OHLC-only assumption.
         if (openTrade) {
           const isLong = openTrade.direction === 'LONG';
           if ((isLong && current.low <= openTrade.stopLoss) || (!isLong && current.high >= openTrade.stopLoss)) {
-            openTrade.exitPrice = openTrade.stopLoss;
-            openTrade.pnl = isLong
-              ? (openTrade.stopLoss - openTrade.entry) / openTrade.entry
-              : (openTrade.entry - openTrade.stopLoss) / openTrade.entry;
+            openTrade.exitPrice = this.applyExitSlippage(openTrade.stopLoss, isLong, slippage);
+            openTrade.pnl = this.netReturn(openTrade.entry, openTrade.exitPrice, isLong, feeRate);
             openTrade.closeIdx = i;
             openTrade.reason = 'SL_HIT';
             trades.push({ ...openTrade });
             this.emit('trade_closed', openTrade);
             openTrade = null;
           } else if ((isLong && current.high >= openTrade.takeProfit) || (!isLong && current.low <= openTrade.takeProfit)) {
-            openTrade.exitPrice = openTrade.takeProfit;
-            openTrade.pnl = isLong
-              ? (openTrade.takeProfit - openTrade.entry) / openTrade.entry
-              : (openTrade.entry - openTrade.takeProfit) / openTrade.entry;
+            openTrade.exitPrice = this.applyExitSlippage(openTrade.takeProfit, isLong, slippage);
+            openTrade.pnl = this.netReturn(openTrade.entry, openTrade.exitPrice, isLong, feeRate);
             openTrade.closeIdx = i;
             openTrade.reason = 'TP_HIT';
             trades.push({ ...openTrade });
@@ -118,34 +147,18 @@ export class ReplayEngine extends EventEmitter {
         if (i % 5 !== 0) continue;
 
         const signal = await confluenceEngine.buildSignal(cfg.pair, candleSlice, cfg.timeframe);
-        if (!signal || signal.confidence < 70) continue;
+        if (!signal || signal.confidence < config.signals.minConfidenceScore) continue;
 
         this.emit('signal', signal);
-
-        openTrade = {
-          signalId: signal.id,
-          pair: cfg.pair,
-          direction: signal.direction,
-          entry: current.close,
-          stopLoss: signal.stopLoss,
-          takeProfit: signal.takeProfit,
-          exitPrice: 0,
-          pnl: 0,
-          rr: signal.riskReward,
-          openIdx: i,
-          closeIdx: 0,
-          reason: '',
-        };
+        pendingSignal = signal;
       }
 
       // Close any open trade at end
       if (openTrade) {
         const lastCandle = allCandles[allCandles.length - 1]!;
-        openTrade.exitPrice = lastCandle.close;
         const isLong = openTrade.direction === 'LONG';
-        openTrade.pnl = isLong
-          ? (lastCandle.close - openTrade.entry) / openTrade.entry
-          : (openTrade.entry - lastCandle.close) / openTrade.entry;
+        openTrade.exitPrice = this.applyExitSlippage(lastCandle.close, isLong, slippage);
+        openTrade.pnl = this.netReturn(openTrade.entry, openTrade.exitPrice, isLong, feeRate);
         openTrade.reason = 'REPLAY_END';
         trades.push({ ...openTrade });
       }
@@ -168,6 +181,20 @@ export class ReplayEngine extends EventEmitter {
 
   stop(): void {
     this.shouldStop = true;
+  }
+
+  private applyExitSlippage(referencePrice: number, isLong: boolean, slippage: number): number {
+    return isLong
+      ? referencePrice * (1 - slippage)
+      : referencePrice * (1 + slippage);
+  }
+
+  private netReturn(entry: number, exit: number, isLong: boolean, feeRate: number): number {
+    const gross = isLong ? (exit - entry) / entry : (entry - exit) / entry;
+    // Entry fee is feeRate * entry-notional. Exit fee is scaled by exit/entry
+    // so pnl remains a return relative to entry notional.
+    const fees = feeRate + feeRate * (exit / entry);
+    return gross - fees;
   }
 
   private computeReplayMetrics(trades: ReplayTrade[]) {

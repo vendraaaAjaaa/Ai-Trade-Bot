@@ -8,7 +8,7 @@
 
 ### What This Bot Does
 
-An institutionally-disciplined AI trading platform that trades Binance Futures (BTCUSDT, ETHUSDT, SOLUSDT) using a 15-step signal pipeline with 7 AI agents (5 deterministic + Codex CLI + Gemini CLI), multi-timeframe analysis, market regime classification, and 5 configurable strategy modes.
+An institutionally-disciplined AI trading platform that trades Binance USDⓈ-M Futures (BTCUSDT, ETHUSDT, SOLUSDT, XAUUSDT) using a 15-step signal pipeline with 7 AI agents (5 deterministic + Codex CLI + Gemini CLI), multi-timeframe analysis, market regime classification, and 5 configurable strategy modes.
 
 ### Core Philosophy
 

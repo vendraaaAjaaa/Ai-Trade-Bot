@@ -14,6 +14,7 @@ export const apiClient = {
   getSignals: () => api.get('/signals').then(r => r.data),
   getSignal: (pair: string) => api.get(`/signals/${pair}`).then(r => r.data),
   getSignalHistory: (limit = 20) => api.get(`/signals/history?limit=${limit}`).then(r => r.data),
+  getRejectedSignals: (limit = 100) => api.get(`/signals/rejected?limit=${limit}`).then(r => r.data),
   evaluateSignal: (pair: string, timeframe: string) =>
     api.post('/signals/evaluate', { pair, timeframe }).then(r => r.data),
 

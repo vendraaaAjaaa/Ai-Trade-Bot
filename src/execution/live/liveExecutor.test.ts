@@ -22,9 +22,12 @@ jest.mock('../../redis/client', () => ({
   redis: {
     getJson: jest.fn().mockResolvedValue(null),
     setJson: jest.fn().mockResolvedValue(undefined),
+    acquireLock: jest.fn().mockResolvedValue(true),
+    releaseLock: jest.fn().mockResolvedValue(undefined),
   },
   CacheKeys: {
     liveCircuitBreaker: () => 'live:circuit_breaker',
+    liveExecutionLock: (pair: string) => `live:execution_lock:${pair}`,
   },
 }));
 
@@ -177,6 +180,7 @@ describe('LiveExecutor protective order handling and fill reconciliation', () =>
 
     const risk = makeRisk();
     const persistPosition = jest.fn().mockResolvedValue(undefined);
+    const frequency = { recordTrade: jest.fn(async (): Promise<void> => {}) };
     const circuitBreaker = {
       assertCanTrade: jest.fn().mockResolvedValue({
         allowed: !options.activeBreaker,
@@ -196,6 +200,7 @@ describe('LiveExecutor protective order handling and fill reconciliation', () =>
       sendEmergencyCloseFailed: jest.fn(async () => {
         if (options.alertFails) throw new Error('telegram down');
       }),
+      sendLiveStateDegraded: jest.fn(async (_event: unknown): Promise<void> => {}),
     };
 
     const executor = new LiveExecutor({
@@ -205,13 +210,14 @@ describe('LiveExecutor protective order handling and fill reconciliation', () =>
       persistPosition: persistPosition as unknown as LiveExecutorOptions['persistPosition'],
       circuitBreaker: circuitBreaker as unknown as LiveExecutorOptions['circuitBreaker'],
       alertService,
+      frequency,
     });
 
-    return { executor, calls, risk, persistPosition, circuitBreaker, alertService };
+    return { executor, calls, risk, persistPosition, frequency, circuitBreaker, alertService };
   }
 
   it('returns EXECUTED_WITH_PROTECTION after market order and SL/TP succeed', async () => {
-    const { executor, calls, risk, persistPosition } = buildExecutor();
+    const { executor, calls, risk, persistPosition, frequency } = buildExecutor();
 
     const result = await executor.executeSignal(makeSignal(), 10000);
 
@@ -220,6 +226,7 @@ describe('LiveExecutor protective order handling and fill reconciliation', () =>
     expect(result.position?.entryPrice).toBe(65000);
     expect(persistPosition).toHaveBeenCalledTimes(1);
     expect(risk.onPositionOpened).toHaveBeenCalledTimes(1);
+    expect(frequency.recordTrade).toHaveBeenCalledTimes(1);
     expect(calls.filter((call) => call.endpoint === '/fapi/v1/order')).toHaveLength(3);
     expect(calls[1]?.params.quantity).toBe('0.123');
     expect(calls[2]?.params.reduceOnly).toBe('true');

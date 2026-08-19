@@ -9,7 +9,7 @@ import { selfReviewEngine } from '../../review/selfReviewEngine';
 import { frequencyLimiter } from '../../strategy/frequencyLimiter';
 import { sessionFilter } from '../../session/sessionFilter';
 import { marketRegimeEngine } from '../../regime/marketRegimeEngine';
-import type { TradingSignal, Position, RiskAssessment, TradingPair } from '../../utils/types';
+import { isTradingPair, type TradingSignal, type Position, type RiskAssessment, type TradingPair } from '../../utils/types';
 import type { ExecutionQuality, MarketRegime, SessionName } from '../../utils/types2';
 
 const log = createLogger('dryrun-v2');
@@ -55,6 +55,7 @@ export class DryRunExecutor extends EventEmitter {
   private positionSessions = new Map<string, string>();
   private initPromise: Promise<void>;
   private initialized = false;
+  private lastExecutionRejectionReason: string | null = null;
 
   constructor() {
     super();
@@ -148,7 +149,7 @@ export class DryRunExecutor extends EventEmitter {
     const liquidationPrice = this.toFiniteNumber(row.liquidation_price);
     const openedAt = this.toTimestamp(row.opened_at);
 
-    if (!['BTCUSDT', 'ETHUSDT', 'SOLUSDT'].includes(pair)) return null;
+    if (!isTradingPair(pair)) return null;
     if (direction !== 'LONG' && direction !== 'SHORT') return null;
     if ([entryPrice, currentPrice, quantity, leverage, margin, stopLoss, takeProfit, liquidationPrice].some((value) => !Number.isFinite(value) || value <= 0)) return null;
     if (!Number.isFinite(openedAt) || openedAt <= 0) return null;
@@ -217,12 +218,18 @@ export class DryRunExecutor extends EventEmitter {
 
   async executeSignal(signal: TradingSignal): Promise<Position | null> {
     await this.ensureInitialized();
+    this.lastExecutionRejectionReason = null;
     const risk = await riskManager.assessSignal(signal, this.wallet.balance);
     if (!risk.isAllowed) {
+      this.lastExecutionRejectionReason = risk.reason ?? 'Rejected by risk manager';
       log.warn({ reason: risk.reason, pair: signal.pair }, 'DryRun: Trade rejected by risk manager');
       return null;
     }
     return this.openPosition(signal, risk);
+  }
+
+  getLastExecutionRejectionReason(): string | null {
+    return this.lastExecutionRejectionReason;
   }
 
   private async openPosition(signal: TradingSignal, risk: RiskAssessment): Promise<Position | null> {
@@ -238,6 +245,7 @@ export class DryRunExecutor extends EventEmitter {
     const margin = (quantity * filledPrice) / leverage;
     const fee = quantity * filledPrice * config.dryRun.feeRate;
     if (!Number.isFinite(margin) || margin <= 0 || !Number.isFinite(fee) || fee < 0) {
+      this.lastExecutionRejectionReason = 'Invalid margin or fee calculation';
       log.warn({ pair: signal.pair, margin, fee }, 'DryRun: Invalid margin or fee; refusing position');
       return null;
     }
@@ -248,6 +256,7 @@ export class DryRunExecutor extends EventEmitter {
         required: margin + fee,
         freeMargin: this.wallet.freeMargin,
       }, 'DryRun: Insufficient free margin; refusing position');
+      this.lastExecutionRejectionReason = `Insufficient free margin: required ${Number(margin + fee).toFixed(2)}, available ${Number(this.wallet.freeMargin).toFixed(2)}`;
       return null;
     }
 

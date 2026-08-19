@@ -10,6 +10,7 @@ export type RejectionCategory =
   | 'quality'
   | 'confidence'
   | 'mtf'
+  | 'ai'
   | 'patience'
   | 'consensus'
   | 'risk'

@@ -5,11 +5,21 @@ describe('configuration safety validation', () => {
     const cfg = parseConfig({ NODE_ENV: 'test' });
 
     expect(cfg.trading.mode).toBe('dryrun');
+    expect(cfg.trading.pairs).toContain('XAUUSDT');
     expect(cfg.binance.testnet).toBe(true);
     expect(cfg.risk.maxPositionNotionalPercent).toBe(10);
     expect(cfg.dryRun.restoreOpenPositions).toBe(true);
     expect(cfg.dryRun.strictRestore).toBe(false);
     expect(cfg.dashboard.backendApiUrl).toBe('http://localhost:3001');
+  });
+
+  it('accepts XAUUSDT as a configured trading pair', () => {
+    const cfg = parseConfig({
+      NODE_ENV: 'test',
+      TRADING_PAIRS: 'xauusdt,btcusdt',
+    });
+
+    expect(cfg.trading.pairs).toEqual(['XAUUSDT', 'BTCUSDT']);
   });
 
   it('rejects live mode when BINANCE_TESTNET is missing', () => {

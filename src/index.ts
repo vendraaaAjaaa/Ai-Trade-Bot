@@ -7,6 +7,7 @@ import { BinanceWebSocketService } from './websocket/binanceWebSocket';
 import { signalEngine } from './signals/signalEngine';
 import { dryRunExecutor } from './execution/dryrun/dryRunExecutor';
 import { liveExecutor } from './execution/live/liveExecutor';
+import { livePositionMonitor } from './execution/live/livePositionMonitor';
 import { telegramNotifier } from './telegram/telegramBot';
 import { createApiServer } from './dashboard/apiServer';
 import { marketRegimeEngine } from './regime/marketRegimeEngine';
@@ -16,7 +17,9 @@ import { frequencyLimiter } from './strategy/frequencyLimiter';
 import { trackTrade, detectMEV } from './smartmoney/smartMoneyAnalysis';
 import { updateTradeBuffer } from './volume/volumeAnalysis';
 import { config } from './config';
+import { riskManager } from './risk/riskManager';
 import { marketDataService } from './market/marketDataService';
+import { binanceFilterService } from './exchange/binanceFilters';
 import type { TradingPair, Timeframe, AggregateTrade } from './utils/types';
 import type { NoTradeDecision } from './utils/types2';
 
@@ -34,11 +37,43 @@ async function bootstrap() {
   await runMigrations();
 
   log.info('Connecting to Redis...');
-  if (!await redis.healthCheck()) log.warn('Redis unavailable — running without cache');
+  const redisHealthy = await redis.healthCheck();
+  if (!redisHealthy) {
+    if (config.trading.mode === 'live') {
+      log.error('Redis unavailable in LIVE mode — refusing to start because risk/circuit-breaker state would be unsafe');
+      process.exit(1);
+    }
+    log.warn('Redis unavailable — continuing only because trading mode is not live');
+  }
+
+  if (config.trading.mode !== 'replay') {
+    log.info({ pairs: config.trading.pairs, testnet: config.binance.testnet }, 'Validating configured Binance Futures symbols...');
+    try {
+      await binanceFilterService.validateConfiguredSymbols(config.trading.pairs as TradingPair[]);
+    } catch (err) {
+      log.error({ err, pairs: config.trading.pairs, testnet: config.binance.testnet },
+        'Configured trading pair is unavailable or not tradeable in this Binance environment; refusing to start');
+      process.exit(1);
+    }
+  }
+
+  if (config.trading.mode === 'live') {
+    // Register lifecycle listeners before startup reconciliation. Reconciliation can
+    // discover and close a stale DB position immediately during start().
+    livePositionMonitor.on('position_closed', async ({ position, reason }) => {
+      await telegramNotifier.sendPositionClosed(position, reason).catch(() => {});
+    });
+
+    await riskManager.loadState();
+    await liveExecutor.initialize();
+    await livePositionMonitor.start();
+  }
 
   // ---- Initialize strategy & frequency state ----
   await strategyManager.initialize();
-  await dryRunExecutor.init();
+  if (config.trading.mode === 'dryrun') {
+    await dryRunExecutor.init();
+  }
   const mode = strategyManager.getMode();
   const modeCfg = strategyManager.getConfig();
   log.info({ mode, maxTrades: modeCfg.maxTradesPerDay, minConfidence: modeCfg.minConfidence }, 'Strategy mode loaded');
@@ -137,43 +172,79 @@ async function bootstrap() {
 
   // ---- Signal → Execution pipeline ----
   signalEngine.on('signal', async (signal) => {
-    // Pre-execution session check
-    const session = sessionFilter.getCurrentSession();
-    if (!session.tradingAllowed) {
-      log.info({ session: session.name }, 'Signal skipped: session not tradeable');
-      return;
-    }
-
-    // Send Telegram alert for approved signal
-    await telegramNotifier.sendSignalAlert(signal).catch(() => {});
-
-    let position = null;
-    if (config.trading.mode === 'dryrun') {
-      position = await dryRunExecutor.executeSignal(signal);
-    } else if (config.trading.mode === 'live') {
-      const balance = await liveExecutor.getAccountBalance();
-      const liveResult = await liveExecutor.executeSignal(signal, balance);
-      position = liveResult.position;
-      if (liveResult.status !== 'EXECUTED_WITH_PROTECTION') {
-        log.error({ status: liveResult.status, reason: liveResult.reason, pair: signal.pair }, 'Live execution did not open a protected position');
+    try {
+      // Telegram is intentionally execution-gated. A strategy-approved setup that
+      // later fails session/risk/circuit-breaker/margin checks stays on the web
+      // dashboard and is NOT pushed as a valid Telegram signal.
+      const session = sessionFilter.getCurrentSession();
+      if (!session.tradingAllowed) {
+        const reason = `Pre-execution session gate blocked trading: ${session.description}`;
+        log.info({ session: session.name }, 'Signal skipped: session not tradeable');
+        await signalEngine.recordNoTrade(signal.pair, 'session', reason, { signalId: signal.id, stage: 'pre_execution' });
+        return;
       }
-    }
 
-    if (position) {
-      await telegramNotifier.sendPositionOpened(position).catch(() => {});
+      let position = null;
+      if (config.trading.mode === 'dryrun') {
+        position = await dryRunExecutor.executeSignal(signal);
+        if (!position) {
+          const reason = dryRunExecutor.getLastExecutionRejectionReason() ?? 'Dry-run executor rejected the signal';
+          await signalEngine.recordNoTrade(signal.pair, 'risk', reason, { signalId: signal.id, stage: 'execution' });
+        }
+      } else if (config.trading.mode === 'live') {
+        const balance = await liveExecutor.getAccountBalance();
+        const liveResult = await liveExecutor.executeSignal(signal, balance);
+        position = liveResult.position;
+        if (liveResult.status === 'EXECUTED_WITH_PROTECTION_STATE_DEGRADED') {
+          log.error(
+            { status: liveResult.status, reason: liveResult.reason, pair: signal.pair },
+            'CRITICAL: Live position is protected but local state is degraded; circuit breaker requires reconciliation',
+          );
+        } else if (liveResult.status !== 'EXECUTED_WITH_PROTECTION') {
+          log.error({ status: liveResult.status, reason: liveResult.reason, pair: signal.pair }, 'Live execution did not complete normally');
+        }
+
+        if (!position) {
+          await signalEngine.recordNoTrade(
+            signal.pair,
+            'execution',
+            liveResult.reason ?? `Live executor returned ${liveResult.status}`,
+            { signalId: signal.id, stage: 'execution', executionStatus: liveResult.status },
+          );
+        }
+      }
+
+      if (position) {
+        // Only a signal that survived the full decision + execution/risk path reaches Telegram.
+        await signalEngine.markSignalExecutable(signal).catch((err) => log.warn({ err, pair: signal.pair }, 'Failed to cache executable signal for Telegram /signals'));
+        await telegramNotifier.sendSignalAlert(signal).catch(() => {});
+        await telegramNotifier.sendPositionOpened(position).catch(() => {});
+      }
+    } catch (err) {
+      // EventEmitter does not await async listeners. Never allow a rejected balance
+      // lookup/execution promise to become an unhandled process-level rejection.
+      log.error({ err, pair: signal.pair }, 'Signal execution pipeline failed safely; no automatic retry will be attempted');
+      await signalEngine.recordNoTrade(
+        signal.pair,
+        'execution',
+        'Execution pipeline failed safely; inspect backend logs before retrying',
+        { signalId: signal.id, stage: 'execution_exception' },
+      ).catch(() => {});
     }
   });
 
   // ---- No-trade events ----
-  signalEngine.on('no_trade', async (data: { pair: string; decision: NoTradeDecision }) => {
-    log.debug({ pair: data.pair, category: data.decision.category, reason: data.decision.primaryReason }, 'No trade');
-    await telegramNotifier.sendNoTradeAlert(data.pair, data.decision).catch(() => {});
+  // Rejections are web/dashboard-only by design. Telegram stays reserved for
+  // executable/accepted signals and operational position/cooldown alerts.
+  signalEngine.on('no_trade', (data: { pair: string; decision: NoTradeDecision }) => {
+    log.debug({ pair: data.pair, category: data.decision.category, reason: data.decision.primaryReason }, 'No trade (dashboard only)');
   });
 
   // ---- Position events ----
   dryRunExecutor.on('position_closed', async ({ position, reason }) => {
     await telegramNotifier.sendPositionClosed(position, reason).catch(() => {});
   });
+
 
   dryRunExecutor.on('position_liquidated', async (position) => {
     await telegramNotifier.sendPositionClosed(position, 'LIQUIDATED').catch(() => {});
@@ -226,6 +297,7 @@ function scheduleDailyReport() {
 async function gracefulShutdown(ws: BinanceWebSocketService) {
   log.info('Shutting down...');
   ws.stop();
+  livePositionMonitor.stop();
   telegramNotifier.stop();
   await redis.close();
   await db.close();

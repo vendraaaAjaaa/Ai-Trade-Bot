@@ -1,40 +1,30 @@
 import type { TradingSignal, AIValidationResult, AgentResult } from '../../utils/types';
+import type { StrategyMode } from '../../utils/types2';
 import { VolumeAgent, PatternAgent, IndicatorAgent, MEVAgent, RiskAgent } from '../agents/agentDefinitions';
 import { CodexTradingAgent } from '../codex/codexAgent';
 import { GeminiTradingAgent } from '../gemini/geminiAgent';
 import { createLogger } from '../../utils/logger';
 import { redis, CacheKeys } from '../../redis/client';
+import { config } from '../../config';
+import { strategyManager } from '../../strategy/strategyModes';
 
 const log = createLogger('reasoning');
 
 // =============================================
-// MULTI-AGENT REASONING ENGINE  (7 agents)
+// MULTI-AGENT REASONING ENGINE
 // =============================================
+// Deterministic agents are the stable baseline. Codex/Gemini are validators,
+// never direct order generators. CLI fallback output is intentionally NOT given
+// a second AI weight because it is derived from the same local signal features.
 //
-//  NO API KEY REQUIRED for any agent.
+// Dynamic weighting:
+//   both real CLIs: deterministic 55%, Codex 25%, Gemini 20%
+//   Codex only:     deterministic 65%, Codex 35%
+//   Gemini only:    deterministic 70%, Gemini 30%
+//   no real CLI:    deterministic 100%
 //
-//  Deterministic agents (always run, pure TypeScript):
-//    1. VolumeAgent      — spikes, whale, absorption, spoofing
-//    2. PatternAgent     — BOS, CHOCH, OB, FVG, breakout
-//    3. IndicatorAgent   — EMA, RSI divergence, MACD, VWAP
-//    4. MEVAgent         — MEV / spoofing / smart money flow
-//    5. RiskAgent        — RR, SL sizing, ATR, confidence gate
-//
-//  CLI subprocess agents (graceful fallback to deterministic rules):
-//    6. CodexCLIAgent    — openai/codex via stdin pipe
-//    7. GeminiCLIAgent   — google/gemini-cli via stdin pipe (free tier)
-//
-//  Auth (one-time, no billing):
-//    codex auth login    (browser OAuth)
-//    gemini auth login   (Google account, 60 req/min free)
-//
-//  Scoring weights:
-//    deterministic agents → 60%
-//    CLI agents           → 40%
-//
-//  Hard veto:
-//    RiskAgent score < 25              → block signal
-//    Both CLI agents flag 2+ risks     → block signal
+// In live mode, AI_REQUIRE_REAL_CLI_LIVE=true makes loss of both real CLIs a
+// fail-closed condition. Dry-run/replay can continue deterministically.
 // =============================================
 
 export class ReasoningEngine {
@@ -52,20 +42,23 @@ export class ReasoningEngine {
   ];
 
   async validateSignal(signal: TradingSignal): Promise<AIValidationResult> {
+    const mode = strategyManager.getMode();
+    const threshold = this.thresholdFor(mode);
+
     log.info(
-      { pair: signal.pair, direction: signal.direction, confidence: signal.confidence },
-      'Reasoning engine: 5 deterministic + Codex CLI + Gemini CLI',
+      { pair: signal.pair, direction: signal.direction, confidence: signal.confidence, mode, threshold },
+      'Reasoning engine: deterministic baseline + available real CLI validators',
     );
 
-    // 3-min cache per pair+direction to avoid hammering CLIs
-    const cacheKey = CacheKeys.agentCache('v2', `${signal.pair}:${signal.direction}`);
+    // Cache exactly this signal, not merely pair+direction. Reusing an AI verdict
+    // across different entries/stops/indicator snapshots can approve the wrong setup.
+    const cacheKey = CacheKeys.agentCache('v3', signal.id);
     const cached = await redis.getJson<AIValidationResult>(cacheKey);
     if (cached && Date.now() - cached.timestamp < 3 * 60 * 1000) {
-      log.debug('Returning cached validation');
+      log.debug({ signalId: signal.id }, 'Returning per-signal cached validation');
       return cached;
     }
 
-    // ---- Run all 7 agents in parallel ----
     const allAgents = [...this.deterministicAgents, ...this.cliAgents];
     const settled = await Promise.allSettled(allAgents.map((a) => a.analyzeSignal(signal)));
 
@@ -77,39 +70,66 @@ export class ReasoningEngine {
         analysis: 'Agent unavailable.',
         score: 50,
         flags: ['INFO: Agent did not respond'],
+        available: false,
+        isFallback: true,
       };
     });
 
-    // ---- Weighted scoring ----
-    const detScores = agentResults.slice(0, 5).map((r) => r.score);
-    const cliScores = agentResults.slice(5).map((r) => r.score);
-    const detAvg    = avg(detScores);
-    const cliAvg    = avg(cliScores);
-    const weighted  = detAvg * 0.6 + cliAvg * 0.4;
+    const deterministic = agentResults.slice(0, 5);
+    const codex = agentResults.find((r) => r.agentName === 'CodexCLIAgent');
+    const gemini = agentResults.find((r) => r.agentName === 'GeminiCLIAgent');
+    const codexReal = codex?.available === true && codex.isFallback !== true;
+    const geminiReal = gemini?.available === true && gemini.isFallback !== true;
 
-    // ---- Validation decision ----
-    const isValid =
-      weighted >= 45 &&
-      signal.confidence >= 65 &&
-      signal.riskReward >= 1.5 &&
-      !this.hardVeto(agentResults);
+    const deterministicScore = avg(deterministic.map((r) => r.score));
+    const weights = this.weights(codexReal, geminiReal);
+    const weighted =
+      deterministicScore * weights.deterministic +
+      (codexReal ? codex!.score * weights.codex : 0) +
+      (geminiReal ? gemini!.score * weights.gemini : 0);
 
-    // ---- Risk flags (WARN / RISK / ERROR prefixes) ----
+    const realCliAgents = [
+      ...(codexReal ? ['CodexCLIAgent'] : []),
+      ...(geminiReal ? ['GeminiCLIAgent'] : []),
+    ];
+    const fallbackAgents = [
+      ...(!codexReal ? ['CodexCLIAgent'] : []),
+      ...(!geminiReal ? ['GeminiCLIAgent'] : []),
+    ];
+
+    const missingRequiredCli =
+      config.trading.mode === 'live' &&
+      config.aiValidation.requireRealCliInLive &&
+      realCliAgents.length === 0;
+
+    const vetoed = this.hardVeto(agentResults);
+    const isValid = !config.aiValidation.enabled
+      ? true
+      : !missingRequiredCli && weighted >= threshold && !vetoed;
+
     const risks = agentResults.flatMap((r) =>
       r.flags.filter((f) => /^(WARN|RISK|ERROR)/i.test(f)),
     );
+    if (missingRequiredCli) {
+      risks.push('ERROR: live mode requires at least one real CLI validator, but Codex/Gemini were unavailable');
+    }
 
-    // ---- Combined reasoning text ----
     const reasoning = agentResults
-      .map((r) => `[${r.agentName}] score=${r.score}\n${r.analysis}`)
+      .map((r) => `[${r.agentName}] score=${r.score} source=${r.available === true ? 'real-cli' : r.isFallback ? 'fallback' : 'deterministic'}\n${r.analysis}`)
       .join('\n\n');
 
-    // ---- Trade journal ----
     const journal = this.journal(signal, agentResults, weighted);
 
     const result: AIValidationResult = {
       isValid,
       confidence: Math.round(weighted),
+      threshold,
+      deterministicScore: Math.round(deterministicScore),
+      ...(codexReal ? { codexScore: codex!.score } : {}),
+      ...(geminiReal ? { geminiScore: gemini!.score } : {}),
+      realCliAgents,
+      fallbackAgents,
+      weights,
       reasoning,
       risks,
       journal,
@@ -121,31 +141,51 @@ export class ReasoningEngine {
 
     log.info({
       pair: signal.pair,
+      signalId: signal.id,
       isValid,
       weighted: weighted.toFixed(1),
-      detAvg: detAvg.toFixed(1),
-      cliAvg: cliAvg.toFixed(1),
+      threshold,
+      deterministicScore: deterministicScore.toFixed(1),
+      codexScore: codexReal ? codex!.score : 'fallback',
+      geminiScore: geminiReal ? gemini!.score : 'fallback',
+      realCliAgents,
+      vetoed,
       risks: risks.length,
     }, 'Validation complete');
 
     return result;
   }
 
+  private thresholdFor(mode: StrategyMode): number {
+    return config.aiValidation.thresholds[mode];
+  }
+
+  private weights(codexReal: boolean, geminiReal: boolean): AIValidationResult['weights'] {
+    if (codexReal && geminiReal) return { deterministic: 0.55, codex: 0.25, gemini: 0.20 };
+    if (codexReal) return { deterministic: 0.65, codex: 0.35, gemini: 0 };
+    if (geminiReal) return { deterministic: 0.70, codex: 0, gemini: 0.30 };
+    return { deterministic: 1, codex: 0, gemini: 0 };
+  }
+
   private hardVeto(results: AgentResult[]): boolean {
     const riskAgent = results.find((r) => r.agentName === 'RiskAgent');
     if (riskAgent && riskAgent.score < 25) return true;
 
-    const codexFlags  = results.find((r) => r.agentName === 'CodexCLIAgent')?.flags.filter((f) => /^(WARN|RISK)/i.test(f)).length ?? 0;
-    const geminiFlags = results.find((r) => r.agentName === 'GeminiCLIAgent')?.flags.filter((f) => /^(WARN|RISK)/i.test(f)).length ?? 0;
-    if (codexFlags >= 2 && geminiFlags >= 2) return true;
+    // A deterministic CLI fallback must never behave like an independent AI veto.
+    for (const result of results.filter((r) => r.available === true && (r.agentName === 'CodexCLIAgent' || r.agentName === 'GeminiCLIAgent'))) {
+      const criticalRisks = result.flags.filter((f) => /^(WARN|RISK|ERROR)/i.test(f)).length;
+      if (
+        result.score <= config.aiValidation.realCliVetoScore &&
+        criticalRisks >= config.aiValidation.realCliRiskVetoCount
+      ) return true;
+    }
 
     return false;
   }
 
   private journal(signal: TradingSignal, results: AgentResult[], score: number): string {
-    // Prefer real CLI journal sentences (not fallback boilerplate)
     const cliJournal = results
-      .filter((r) => (r.agentName === 'CodexCLIAgent' || r.agentName === 'GeminiCLIAgent'))
+      .filter((r) => r.available === true && (r.agentName === 'CodexCLIAgent' || r.agentName === 'GeminiCLIAgent'))
       .map((r) => r.analysis)
       .filter((a) => a.length > 20 && !a.includes('unavailable') && !a.includes('Fallback'))
       .join(' ');
@@ -165,7 +205,7 @@ export class ReasoningEngine {
     if (p.hasOrderBlock)    parts.push(`OB @ ${p.orderBlockLevel?.toFixed(2)}.`);
     if (p.hasFairValueGap)  parts.push('FVG filling.');
     parts.push(`${i.trend.toUpperCase()} EMA, RSI ${i.rsi.toFixed(1)}, MACD ${i.macdHistogram > 0 ? '▲' : '▼'}.`);
-    parts.push(`RR ${signal.riskReward.toFixed(2)}:1 | Agent consensus ${score.toFixed(0)}/100.`);
+    parts.push(`RR ${signal.riskReward.toFixed(2)}:1 | AI validation ${score.toFixed(0)}/100.`);
 
     return parts.join(' ');
   }

@@ -67,6 +67,22 @@ async function createTables(): Promise<void> {
   `);
   await db.query(`CREATE INDEX IF NOT EXISTS idx_signals_pair ON signals(pair, created_at DESC)`);
 
+  // Rejected/no-trade evaluations are persisted separately from approved signals.
+  // This keeps Telegram clean while preserving full operator visibility in the web dashboard.
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS signal_rejections (
+      id BIGSERIAL PRIMARY KEY,
+      pair VARCHAR(20) NOT NULL,
+      category VARCHAR(30) NOT NULL,
+      reason TEXT NOT NULL,
+      strategy_mode VARCHAR(30),
+      metadata JSONB NOT NULL DEFAULT '{}',
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    )
+  `);
+  await db.query(`CREATE INDEX IF NOT EXISTS idx_signal_rejections_created ON signal_rejections(created_at DESC)`);
+  await db.query(`CREATE INDEX IF NOT EXISTS idx_signal_rejections_pair ON signal_rejections(pair, created_at DESC)`);
+
   // Positions table
   await db.query(`
     CREATE TABLE IF NOT EXISTS positions (
@@ -95,6 +111,26 @@ async function createTables(): Promise<void> {
     )
   `);
   await db.query(`CREATE INDEX IF NOT EXISTS idx_positions_status ON positions(status, pair)`);
+
+  // Live execution reconciliation metadata. ALTER keeps existing installations upgrade-safe.
+  await db.query(`ALTER TABLE positions ADD COLUMN IF NOT EXISTS exchange_entry_order_id VARCHAR(64)`);
+  await db.query(`ALTER TABLE positions ADD COLUMN IF NOT EXISTS entry_client_order_id VARCHAR(64)`);
+  await db.query(`ALTER TABLE positions ADD COLUMN IF NOT EXISTS sl_order_id VARCHAR(64)`);
+  await db.query(`ALTER TABLE positions ADD COLUMN IF NOT EXISTS sl_client_order_id VARCHAR(64)`);
+  await db.query(`ALTER TABLE positions ADD COLUMN IF NOT EXISTS tp_order_id VARCHAR(64)`);
+  await db.query(`ALTER TABLE positions ADD COLUMN IF NOT EXISTS tp_client_order_id VARCHAR(64)`);
+  await db.query(`ALTER TABLE positions ADD COLUMN IF NOT EXISTS close_reason VARCHAR(64)`);
+  await db.query(`CREATE INDEX IF NOT EXISTS idx_positions_live_pair ON positions(mode, status, pair)`);
+
+  // Durable live circuit-breaker state. Redis remains the fast copy; PostgreSQL
+  // prevents a process restart from forgetting an active breaker after Redis write loss.
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS live_circuit_breaker_state (
+      id SMALLINT PRIMARY KEY CHECK (id = 1),
+      state JSONB NOT NULL,
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    )
+  `);
 
   // Orders table
   await db.query(`

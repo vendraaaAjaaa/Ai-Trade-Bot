@@ -1,15 +1,13 @@
 import type { StrategyMode, FrequencyState, LossStreakState, SystemStatus } from '../utils/types2';
 import { redis } from '../redis/client';
 import { createLogger } from '../utils/logger';
+import { strategyManager } from './strategyModes';
 
 const log = createLogger('frequency');
-const FREQ_KEY = 'frequency:state';
+const LEGACY_FREQ_KEY = 'frequency:state';
 const STREAK_KEY = 'streak:state';
 const STATUS_KEY = 'system:status';
-
-const MAX_TRADES_PER_MODE: Record<StrategyMode, number> = {
-  scalping: 5, swing: 2, investing: 1, safe: 1, aggressive: 8,
-};
+const LAST_TRADE_KEY = 'frequency:last_trade';
 
 const LOSS_STREAK_THRESHOLD = 3;
 const COOLDOWN_HOURS = 1.5;
@@ -32,7 +30,6 @@ export class FrequencyLimiter {
       if (Date.now() < streak.cooldownUntil) {
         return { allowed: false, reason: `Loss streak cooldown — ${remaining}min remaining. Reason: ${streak.cooldownReason}` };
       }
-      // Cooldown expired
       await this.exitCooldown();
     }
 
@@ -44,7 +41,6 @@ export class FrequencyLimiter {
       return { allowed: false, reason: `Daily trade limit reached: ${freq.tradesToday}/${freq.maxTradesDay} for ${mode} mode` };
     }
 
-    // Selectivity increases after each trade (become progressively more conservative)
     const tradesPct = freq.tradesToday / freq.maxTradesDay;
     if (tradesPct >= 0.8 && mode !== 'aggressive') {
       return { allowed: false, reason: `Near daily limit (${freq.tradesToday}/${freq.maxTradesDay}) — being extra selective` };
@@ -53,11 +49,14 @@ export class FrequencyLimiter {
     return { allowed: true, reason: `${freq.remainingToday} trades remaining today` };
   }
 
+  /** Atomically records an executed trade for the current UTC day. */
   async recordTrade(): Promise<void> {
-    const state = await this.loadFrequencyState();
-    state.tradesToday++;
-    state.lastTradeTime = Date.now();
-    await redis.setJson(FREQ_KEY, state, 86400);
+    const key = this.dailyTradeCountKey();
+    const count = await redis.incr(key);
+    // Two-day TTL is long enough to survive timezone/day-boundary transitions while
+    // the date in the key guarantees a new UTC day starts at zero.
+    if (count === 1) await redis.expire(key, 2 * 86400);
+    await redis.set(LAST_TRADE_KEY, Date.now().toString(), 2 * 86400);
   }
 
   async recordLoss(): Promise<void> {
@@ -83,13 +82,13 @@ export class FrequencyLimiter {
 
   async recordWin(): Promise<void> {
     const state = await this.loadStreakState();
-    state.consecutiveLosses = 0; // Reset on win
+    state.consecutiveLosses = 0;
     await redis.setJson(STREAK_KEY, state, 86400);
   }
 
   async getFrequencyState(mode: StrategyMode): Promise<FrequencyState> {
     const state = await this.loadFrequencyState();
-    const maxTradesDay = MAX_TRADES_PER_MODE[mode];
+    const maxTradesDay = strategyManager.getConfigFor(mode).maxTradesPerDay;
     const isLimited = state.tradesToday >= maxTradesDay;
     return {
       ...state,
@@ -124,11 +123,26 @@ export class FrequencyLimiter {
   }
 
   private async loadFrequencyState(): Promise<Omit<FrequencyState, 'maxTradesDay' | 'isLimited' | 'remainingToday'>> {
-    const saved = await redis.getJson<FrequencyState>(FREQ_KEY);
-    // Reset if it's a new day
-    if (saved && this.isToday(saved.lastTradeTime || 0)) {
-      return { tradesToday: saved.tradesToday, lastTradeTime: saved.lastTradeTime, minIntervalMinutes: 5 };
+    const [rawCount, rawLastTrade] = await Promise.all([
+      redis.get(this.dailyTradeCountKey()),
+      redis.get(LAST_TRADE_KEY),
+    ]);
+
+    if (rawCount !== null) {
+      const tradesToday = Math.max(0, parseInt(rawCount, 10) || 0);
+      const lastTradeTime = Math.max(0, Number(rawLastTrade) || 0);
+      return { tradesToday, lastTradeTime, minIntervalMinutes: 5 };
     }
+
+    // One-time compatibility migration from the old JSON counter.
+    const legacy = await redis.getJson<FrequencyState>(LEGACY_FREQ_KEY);
+    if (legacy && this.isToday(legacy.lastTradeTime || 0) && legacy.tradesToday > 0) {
+      const key = this.dailyTradeCountKey();
+      await redis.set(key, Math.trunc(legacy.tradesToday).toString(), 2 * 86400);
+      await redis.set(LAST_TRADE_KEY, legacy.lastTradeTime.toString(), 2 * 86400);
+      return { tradesToday: legacy.tradesToday, lastTradeTime: legacy.lastTradeTime, minIntervalMinutes: 5 };
+    }
+
     return { tradesToday: 0, lastTradeTime: 0, minIntervalMinutes: 5 };
   }
 
@@ -138,6 +152,11 @@ export class FrequencyLimiter {
       consecutiveLosses: 0, inCooldown: false, cooldownUntil: 0,
       cooldownReason: '', observationMode: false, lastLossTime: 0,
     };
+  }
+
+  private dailyTradeCountKey(now = new Date()): string {
+    const day = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}-${String(now.getUTCDate()).padStart(2, '0')}`;
+    return `frequency:trades:${day}`;
   }
 
   private isToday(timestamp: number): boolean {

@@ -2,7 +2,31 @@
 // CORE TYPES & INTERFACES
 // =============================================
 
-export type TradingPair = 'BTCUSDT' | 'ETHUSDT' | 'SOLUSDT';
+export const SUPPORTED_TRADING_PAIRS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XAUUSDT'] as const;
+export type TradingPair = typeof SUPPORTED_TRADING_PAIRS[number];
+export type AssetClass = 'crypto' | 'tradfi';
+
+export interface TradingPairProfile {
+  assetClass: AssetClass;
+  displayName: string;
+  /** Conservative application-side cap; exchange filters remain the final source of truth. */
+  maxLeverage: number;
+}
+
+export const TRADING_PAIR_PROFILES: Record<TradingPair, TradingPairProfile> = {
+  BTCUSDT: { assetClass: 'crypto', displayName: 'Bitcoin', maxLeverage: 20 },
+  ETHUSDT: { assetClass: 'crypto', displayName: 'Ethereum', maxLeverage: 20 },
+  SOLUSDT: { assetClass: 'crypto', displayName: 'Solana', maxLeverage: 20 },
+  XAUUSDT: { assetClass: 'tradfi', displayName: 'Gold', maxLeverage: 10 },
+};
+
+export function getTradingPairProfile(pair: TradingPair): TradingPairProfile {
+  return TRADING_PAIR_PROFILES[pair];
+}
+
+export function isTradingPair(value: string): value is TradingPair {
+  return (SUPPORTED_TRADING_PAIRS as readonly string[]).includes(value);
+}
 export type TradeDirection = 'LONG' | 'SHORT';
 export type OrderSide = 'BUY' | 'SELL';
 export type OrderType = 'MARKET' | 'LIMIT' | 'STOP_MARKET' | 'TAKE_PROFIT_MARKET';
@@ -139,6 +163,19 @@ export interface PatternSnapshot {
 export interface AIValidationResult {
   isValid: boolean;
   confidence: number;
+  /** Mode-specific score required for the AI gate. */
+  threshold: number;
+  deterministicScore: number;
+  /** Present only when the real CLI responded; deterministic fallback is never double-counted as AI. */
+  codexScore?: number;
+  geminiScore?: number;
+  realCliAgents: string[];
+  fallbackAgents: string[];
+  weights: {
+    deterministic: number;
+    codex: number;
+    gemini: number;
+  };
   reasoning: string;
   risks: string[];
   journal: string;
@@ -151,6 +188,10 @@ export interface AgentResult {
   analysis: string;
   score: number;
   flags: string[];
+  /** True only when this result came from the actual external CLI/model. */
+  available?: boolean;
+  /** True when the CLI was unavailable and local deterministic rules produced the result. */
+  isFallback?: boolean;
 }
 
 // ---- POSITION ----

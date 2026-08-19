@@ -38,15 +38,17 @@ import { db } from '../database/connection';
 import { redis } from '../redis/client';
 import { config } from '../config';
 import { liveCircuitBreaker } from '../execution/live/liveCircuitBreaker';
+import { liveExecutor } from '../execution/live/liveExecutor';
+import { livePositionMonitor } from '../execution/live/livePositionMonitor';
 import type { MTFAnalysis } from '../utils/types2';
-import type { TradingPair, Timeframe, ReplayConfig } from '../utils/types';
+import { SUPPORTED_TRADING_PAIRS, type TradingPair, type Timeframe, type ReplayConfig } from '../utils/types';
 import type { StrategyMode, NoTradeDecision } from '../utils/types2';
 
 const log = createLogger('api-v2');
 
 const tradingPairSchema = z.preprocess(
   (value) => (typeof value === 'string' ? value.trim().toUpperCase() : value),
-  z.enum(['BTCUSDT', 'ETHUSDT', 'SOLUSDT']),
+  z.enum(SUPPORTED_TRADING_PAIRS),
 );
 const timeframeSchema = z.enum(['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '12h', '1d']);
 const strategyModeSchema = z.enum(['scalping', 'swing', 'investing', 'safe', 'aggressive']);
@@ -201,6 +203,24 @@ function constantTimeEquals(a: string, b: string): boolean {
   return aBuffer.length === bBuffer.length && crypto.timingSafeEqual(aBuffer, bBuffer);
 }
 
+function verifySocketToken(token: unknown): boolean {
+  if (typeof token !== 'string' || !config.dashboard.apiToken) return false;
+  const [expiresRaw, nonce, signature] = token.split('.');
+  if (!expiresRaw || !nonce || !signature || !/^\d+$/.test(expiresRaw)) return false;
+
+  const expiresAt = Number(expiresRaw);
+  const now = Date.now();
+  // Tokens are intentionally short-lived and cannot be minted far into the future.
+  if (!Number.isFinite(expiresAt) || expiresAt < now || expiresAt - now > 5 * 60 * 1000) return false;
+  if (!/^[A-Za-z0-9_-]{8,128}$/.test(nonce)) return false;
+
+  const expected = crypto
+    .createHmac('sha256', config.dashboard.apiToken)
+    .update(`${expiresRaw}.${nonce}`)
+    .digest('hex');
+  return constantTimeEquals(signature, expected);
+}
+
 function authenticateApi(req: Request, res: Response, next: NextFunction): void {
   if (!config.dashboard.apiToken) {
     sendError(res, 503, 'DASHBOARD_AUTH_NOT_CONFIGURED', 'Dashboard API authentication is not configured');
@@ -237,6 +257,14 @@ export function createApiServer() {
     transports: ['websocket', 'polling'],
   });
 
+  io.use((socket, next) => {
+    if (!verifySocketToken(socket.handshake.auth?.['token'])) {
+      next(new Error('unauthorized'));
+      return;
+    }
+    next();
+  });
+
   app.use(applySecurityHeaders);
   app.use(applyCors);
   app.use(applyRateLimit);
@@ -263,10 +291,48 @@ export function createApiServer() {
     res.json({ signals, count: signals.length });
   }));
 
-  app.get('/api/signals/:pair', asyncHandler(async (req, res) => {
-    const { pair } = parse(pairParamsSchema, req.params);
-    const signal = await signalEngine.getLatestSignal(pair as TradingPair);
-    res.json({ signal });
+  // Static signal routes must be registered before /:pair so names such as
+  // "history" and "rejected" are never parsed as trading symbols.
+  app.get('/api/signals/history', asyncHandler(async (req, res) => {
+    const { limit } = parse(limitQuerySchema(20, 500), req.query);
+    const rows = await db.query('SELECT * FROM signals ORDER BY created_at DESC LIMIT $1', [limit]);
+    res.json({ signals: rows });
+  }));
+
+  app.get('/api/signals/rejected', asyncHandler(async (req, res) => {
+    const { limit } = parse(limitQuerySchema(100, 500), req.query);
+    const rows = await db.query<{
+      id: number;
+      pair: string;
+      category: NoTradeDecision['category'];
+      reason: string;
+      strategy_mode: string | null;
+      metadata: Record<string, unknown> | null;
+      created_at: string | Date;
+    }>(
+      `SELECT id, pair, category, reason, strategy_mode, metadata, created_at
+       FROM signal_rejections
+       ORDER BY created_at DESC
+       LIMIT $1`,
+      [limit],
+    );
+
+    const rejections = rows.map((row) => ({
+      id: row.id,
+      pair: row.pair,
+      strategyMode: row.strategy_mode,
+      metadata: row.metadata ?? {},
+      timestamp: row.created_at instanceof Date ? row.created_at.getTime() : new Date(row.created_at).getTime(),
+      decision: {
+        shouldSkip: true,
+        reasons: [row.reason],
+        primaryReason: row.reason,
+        category: row.category,
+        resumeCondition: `Resolve: ${row.reason}`,
+      } satisfies NoTradeDecision,
+    }));
+
+    res.json({ rejections, count: rejections.length });
   }));
 
   app.post('/api/signals/evaluate', asyncHandler(async (req, res) => {
@@ -278,16 +344,19 @@ export function createApiServer() {
     res.json({ signal });
   }));
 
-  app.get('/api/signals/history', asyncHandler(async (req, res) => {
-    const { limit } = parse(limitQuerySchema(20, 500), req.query);
-    const rows = await db.query('SELECT * FROM signals ORDER BY created_at DESC LIMIT $1', [limit]);
-    res.json({ signals: rows });
+  app.get('/api/signals/:pair', asyncHandler(async (req, res) => {
+    const { pair } = parse(pairParamsSchema, req.params);
+    const signal = await signalEngine.getLatestSignal(pair as TradingPair);
+    res.json({ signal });
   }));
 
   // ---- Positions ----
-  app.get('/api/positions', (_req, res) => {
-    res.json({ positions: dryRunExecutor.getOpenPositions() });
-  });
+  app.get('/api/positions', asyncHandler(async (_req, res) => {
+    const positions = config.trading.mode === 'live'
+      ? await livePositionMonitor.getOpenPositions()
+      : dryRunExecutor.getOpenPositions();
+    res.json({ positions });
+  }));
 
   app.get('/api/positions/history', asyncHandler(async (req, res) => {
     const { limit, mode } = parse(tradeHistoryQuerySchema, req.query);
@@ -297,6 +366,10 @@ export function createApiServer() {
 
   app.post('/api/positions/:id/close', asyncHandler(async (req, res) => {
     const { id } = parse(idParamsSchema, req.params);
+    if (config.trading.mode === 'live') {
+      sendError(res, 409, 'LIVE_MANUAL_CLOSE_DISABLED', 'Manual live close is disabled in the dashboard; close on the exchange or implement an explicitly confirmed close workflow');
+      return;
+    }
     const positions = dryRunExecutor.getOpenPositions();
     const pos = positions.find((position) => position.id === id);
     if (!pos) {
@@ -309,9 +382,12 @@ export function createApiServer() {
   }));
 
   // ---- Wallet ----
-  app.get('/api/wallet', (_req, res) => {
-    res.json({ wallet: dryRunExecutor.getWallet() });
-  });
+  app.get('/api/wallet', asyncHandler(async (_req, res) => {
+    const wallet = config.trading.mode === 'live'
+      ? await liveExecutor.getWalletSnapshot()
+      : dryRunExecutor.getWallet();
+    res.json({ wallet });
+  }));
 
   // ---- Analytics ----
   app.get('/api/analytics/metrics', asyncHandler(async (req, res) => {
@@ -492,6 +568,11 @@ export function createApiServer() {
       pairs: config.trading.pairs,
       timeframe: config.trading.defaultTimeframe,
       binanceTestnet: config.binance.testnet,
+      aiValidation: {
+        enabled: config.aiValidation.enabled,
+        requireRealCliInLive: config.aiValidation.requireRealCliInLive,
+        thresholds: config.aiValidation.thresholds,
+      },
       corsOrigins: config.dashboard.corsOrigins,
     });
   });
@@ -512,6 +593,8 @@ export function createApiServer() {
   signalEngine.on('no_trade', (data: { pair: string; decision: NoTradeDecision }) => io.emit('no_trade', data));
   dryRunExecutor.on('position_opened', (data) => io.emit('position_opened', data));
   dryRunExecutor.on('position_closed', (data) => io.emit('position_closed', data));
+  liveExecutor.on('position_opened', (position) => io.emit('position_opened', { position }));
+  livePositionMonitor.on('position_closed', (data) => io.emit('position_closed', data));
   dryRunExecutor.on('position_liquidated', (pos) => io.emit('position_liquidated', pos));
   replayEngine.on('candle', (d) => io.emit('replay_candle', d));
   replayEngine.on('signal', (s) => io.emit('replay_signal', s));
