@@ -1,0 +1,4 @@
+[
+  {"symbol": "SOLUSDT", "from": "2026-12-20", "to": "2026-12-22", "mult": 0.0, "why": "contoh: upgrade jaringan berisiko"},
+  {"symbol": "*", "from": "2026-12-30", "to": "2026-12-30", "mult": 0.5, "why": "contoh: rilis data makro besar"}
+]

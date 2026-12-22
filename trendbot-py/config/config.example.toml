@@ -1,0 +1,25 @@
+# Mode paper saja: bot tidak mengirim order sungguhan.
+mode = "paper"
+market = "spot"                 # "spot" atau "futures"
+allow_short = false             # hasil uji: posisi short tidak menambah keunggulan
+symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "ADAUSDT", "DOGEUSDT", "LINKUSDT", "LTCUSDT", "TRXUSDT"]
+
+target_vol = 0.25               # volatilitas tahunan target; naikkan = leverage lebih besar = drawdown lebih besar
+max_gross = 1.0                 # total eksposur maksimum dibanding modal (spot harus 1.0)
+max_coin = 0.5                  # eksposur maksimum satu koin
+rebalance_threshold = 0.20
+fee_per_side = 0.001            # biaya + slippage yang diasumsikan di paper trading
+funding_annual = 0.0            # isi 0.10 untuk futures agar paper memotong funding
+start_equity = 10000.0
+history_days = 1000
+state_path = "state/state.json"
+log_path = "state/log.csv"
+overlay = "none"                # "none" atau "blackout" (lihat config/blackout.example.json)
+blackout_file = "config/blackout.json"
+
+[guard]
+halve_at = 0.15                 # drawdown 15% dari puncak: posisi dikecilkan setengah
+resume_full_below = 0.10
+halt_at = 0.25                  # drawdown 25%: semua ditutup selama halt_days hari
+halt_days = 30
+enabled = true
